@@ -100,6 +100,8 @@ function jsonResponse(data: unknown, status = 200): Response {
     headers: {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
     },
   });
 }
@@ -256,6 +258,7 @@ async function verifyPaystackTransaction(
   currency?: string;
   status?: string;
   customerEmail?: string;
+  metadata?: Record<string, unknown>;
   error?: string;
 }> {
   const res = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
@@ -275,6 +278,7 @@ async function verifyPaystackTransaction(
       currency?: string;
       reference?: string;
       customer?: { email?: string };
+      metadata?: unknown;
     };
   };
 
@@ -287,12 +291,26 @@ async function verifyPaystackTransaction(
   if (payload.data.currency && payload.data.currency !== 'NGN') {
     return { ok: false, error: 'Unsupported transaction currency' };
   }
+
+  let metadata: Record<string, unknown> = {};
+  if (typeof payload.data.metadata === 'string') {
+    try {
+      const parsed = JSON.parse(payload.data.metadata);
+      if (parsed && typeof parsed === 'object') metadata = parsed as Record<string, unknown>;
+    } catch {
+      metadata = {};
+    }
+  } else if (payload.data.metadata && typeof payload.data.metadata === 'object') {
+    metadata = payload.data.metadata as Record<string, unknown>;
+  }
+
   return {
     ok: true,
     amountKobo: Number(payload.data.amount || 0),
     currency: payload.data.currency || 'NGN',
     status: payload.data.status,
     customerEmail: (payload.data.customer?.email || '').trim().slice(0, 120),
+    metadata,
   };
 }
 
@@ -848,13 +866,14 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     await ensureSchema(env.DB);
   } catch (err) {
     console.error('Database initialization failed:', err);
-    return jsonResponse({ error: 'Database initialization error' }, 500);
+    return jsonResponse({ error: 'Service temporarily unavailable.' }, 500);
   }
 
-  const url = new URL(req.url);
-  const path = url.pathname.replace(/\/+$/, '') || '/';
-  const method = req.method.toUpperCase();
-  const proPriceNgn = Math.max(100, Number(env.PRO_PRICE || 1000) || 1000);
+  try {
+    const url = new URL(req.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const method = req.method.toUpperCase();
+    const proPriceNgn = Math.max(100, Number(env.PRO_PRICE || 1000) || 1000);
 
   // Public runtime config (exposes ONLY Paystack public key, never secret keys)
   if (method === 'GET' && path === '/api/config') {
@@ -960,7 +979,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     try {
       secret = getJwtSecret(env);
     } catch {
-      return jsonResponse({ error: 'Server JWT_SECRET is not configured in environment variables.' }, 500);
+      return jsonResponse({ error: 'Server authentication is temporarily unavailable.' }, 500);
     }
 
     const id = generateId();
@@ -1003,7 +1022,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     try {
       secret = getJwtSecret(env);
     } catch {
-      return jsonResponse({ error: 'Server JWT_SECRET is not configured in environment variables.' }, 500);
+      return jsonResponse({ error: 'Server authentication is temporarily unavailable.' }, 500);
     }
 
     const synced = await syncUserProStatus(env.DB, user);
@@ -1015,7 +1034,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
   if (method === 'POST' && path === '/api/auth/forgot-password') {
     const resendKey = (env.RESEND_API_KEY || '').trim();
     if (!resendKey) {
-      return jsonResponse({ error: 'Password reset email service (RESEND_API_KEY) is not configured.' }, 500);
+      return jsonResponse({ error: 'Password reset email service is not configured yet.' }, 500);
     }
 
     const body = await parseJsonBody<{ email?: string }>(req);
@@ -1885,7 +1904,12 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
   // Public Bio Page (/api/public/profile/:username)
   const publicMatch = path.match(/^\/api\/public\/profile\/([^/]+)$/);
   if (method === 'GET' && publicMatch) {
-    const username = decodeURIComponent(publicMatch[1]).trim().toLowerCase();
+    let username = '';
+    try {
+      username = decodeURIComponent(publicMatch[1]).trim().toLowerCase();
+    } catch {
+      return jsonResponse({ error: 'Invalid creator username.' }, 400);
+    }
     const isPreview = url.searchParams.get('preview') === '1';
 
     const rawUser = await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(username).first<UserRow>();
@@ -2073,6 +2097,11 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         400
       );
     }
+    const metaType = String(verification.metadata?.type || '').trim();
+    const metaUsername = String(verification.metadata?.to_username || '').trim().toLowerCase();
+    if ((metaType && metaType !== 'tip') || (metaUsername && metaUsername !== creator.username)) {
+      return jsonResponse({ error: 'Payment reference does not match this creator tip.' }, 400);
+    }
 
     const result = await recordVerifiedTip(env.DB, {
       creator,
@@ -2161,6 +2190,11 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         { error: verification.error || `Payment amount must be at least ₦${proPriceNgn} for Pro.` },
         400
       );
+    }
+    const metaType = String(verification.metadata?.type || '').trim();
+    const metaUserId = String(verification.metadata?.user_id || '').trim();
+    if ((metaType && metaType !== 'pro_subscription') || (metaUserId && metaUserId !== user.id)) {
+      return jsonResponse({ error: 'Payment reference does not match this Pro subscription.' }, 400);
     }
 
     const result = await recordVerifiedPro(env.DB, {
@@ -2264,6 +2298,11 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         400
       );
     }
+    const metaType = String(verification.metadata?.type || '').trim();
+    const metaProductId = String(verification.metadata?.product_id || '').trim();
+    if ((metaType && metaType !== 'product_sale') || (metaProductId && metaProductId !== product.id)) {
+      return jsonResponse({ error: 'Payment reference does not match this product purchase.' }, 400);
+    }
 
     const result = await recordVerifiedProductSale(env.DB, {
       product,
@@ -2366,6 +2405,10 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         { error: verification.error || 'Could not verify support payment with Paystack (minimum ₦100).' },
         400
       );
+    }
+    const metaType = String(verification.metadata?.type || '').trim();
+    if (metaType && metaType !== 'platform_support') {
+      return jsonResponse({ error: 'Payment reference does not match TAP9JA support.' }, 400);
     }
 
     const finalEmail = supporterEmail || verification.customerEmail || '';
@@ -2525,7 +2568,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     const adminPassword = env.ADMIN_PASSWORD || '';
     if (!adminEmail || !adminPassword) {
       return jsonResponse(
-        { error: 'Admin credentials (ADMIN_EMAIL / ADMIN_PASSWORD) are not set in environment variables.' },
+        { error: 'Admin login is not configured on the server.' },
         500
       );
     }
@@ -2544,7 +2587,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     try {
       secret = getJwtSecret(env);
     } catch {
-      return jsonResponse({ error: 'Server JWT_SECRET is not configured in environment variables.' }, 500);
+      return jsonResponse({ error: 'Server authentication is temporarily unavailable.' }, 500);
     }
 
     const token = await signJwt({ sub: 'admin', role: 'admin', email: adminEmail }, secret, 60 * 60 * 12);
@@ -2828,5 +2871,9 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     }
   }
 
-  return jsonResponse({ error: `Route not found: ${method} ${path}` }, 404);
+    return jsonResponse({ error: `Route not found: ${method} ${path}` }, 404);
+  } catch (err) {
+    console.error('Unhandled API error:', err instanceof Error ? err.message : 'Unknown error');
+    return jsonResponse({ error: 'Internal server error' }, 500);
+  }
 }

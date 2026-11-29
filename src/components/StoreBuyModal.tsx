@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiFetch, openPaystackPopup, type PublicConfig, type PublicProduct } from '../lib/api';
-import { formatNairaFromKobo, PRODUCT_TYPES, type ProductType } from '../shared/platforms';
+import { formatNairaFromKobo, PRODUCT_TYPES, sanitizeExternalUrl, type ProductType } from '../shared/platforms';
 
 interface StoreBuyModalProps {
   open: boolean;
@@ -236,7 +236,7 @@ export function StoreBuyModal({
                 )}
 
               <a
-                href={verifiedData.delivery.externalUrl}
+                href={sanitizeExternalUrl(verifiedData.delivery.externalUrl) || '#'}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-full h-12 px-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-purple-700 text-white text-sm font-bold hover:opacity-95 transition-opacity inline-flex items-center justify-center gap-2 shadow-md"
@@ -257,9 +257,9 @@ export function StoreBuyModal({
         ) : (
           <form onSubmit={handleCheckout} className="space-y-4">
             <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 flex gap-3.5 items-start">
-              {product.cover_url && (
+              {sanitizeExternalUrl(product.cover_url) && (
                 <img
-                  src={product.cover_url}
+                  src={sanitizeExternalUrl(product.cover_url)}
                   alt={product.title}
                   className="h-16 w-16 rounded-xl object-cover border border-slate-200 shrink-0"
                 />

@@ -30,6 +30,7 @@ import {
   parseYouTubeEmbed,
   PRODUCT_TYPES,
   resolveThemeId,
+  sanitizeExternalUrl,
   THEMES,
 } from '../shared/platforms';
 
@@ -290,6 +291,18 @@ export default function PublicBioPage() {
             )}
           </div>
 
+          {/* Top Support Me Button (Below profile header, before music embeds & links — Free & Pro) */}
+          <div className="mt-5">
+            <button
+              type="button"
+              onClick={() => setTipOpen(true)}
+              className={`w-full h-12 px-5 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all ${theme.ctaBg}`}
+            >
+              <HeartHandshake className="h-4 w-4" />
+              <span>Support Me</span>
+            </button>
+          </div>
+
           {/* Music Embeds (YouTube / Spotify) */}
           {(ytEmbed || spotifyEmbed) && (
             <div className="mt-6 space-y-3">
@@ -328,20 +341,23 @@ export default function PublicBioPage() {
             {links.length === 0 ? (
               <p className={`text-center text-sm py-4 ${theme.textMuted}`}>No links added yet.</p>
             ) : (
-              links.map((link) => (
-                <a
-                  key={link.id}
-                  href={link.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => handleCreatorLinkAction(e, link, hasActivePro, profile.username)}
-                  className={`group flex items-center gap-3.5 p-3 transition-all hover:scale-[1.01] active:scale-[0.99] ${theme.linkBg}`}
-                >
-                  <PlatformBadgeIcon platform={link.platform} />
-                  <span className="flex-1 text-sm font-semibold truncate">{link.title}</span>
-                  <ExternalLink className="h-4 w-4 opacity-50 group-hover:opacity-100 shrink-0 transition-opacity" />
-                </a>
-              ))
+              links.map((link) => {
+                const safeHref = sanitizeExternalUrl(link.url) || '#';
+                return (
+                  <a
+                    key={link.id}
+                    href={safeHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => handleCreatorLinkAction(e, { ...link, url: safeHref }, hasActivePro, profile.username)}
+                    className={`group flex items-center gap-3.5 p-3 transition-all hover:scale-[1.01] active:scale-[0.99] ${theme.linkBg}`}
+                  >
+                    <PlatformBadgeIcon platform={link.platform} />
+                    <span className="flex-1 text-sm font-semibold truncate">{link.title}</span>
+                    <ExternalLink className="h-4 w-4 opacity-50 group-hover:opacity-100 shrink-0 transition-opacity" />
+                  </a>
+                );
+              })
             )}
           </div>
 
@@ -370,9 +386,9 @@ export default function PublicBioPage() {
                   return (
                     <div key={product.id} className={`p-3.5 sm:p-4 ${theme.productCardBg}`}>
                       <div className="flex gap-3 items-start">
-                        {product.cover_url && (
+                        {sanitizeExternalUrl(product.cover_url) && (
                           <img
-                            src={product.cover_url}
+                            src={sanitizeExternalUrl(product.cover_url)}
                             alt={product.title}
                             loading="lazy"
                             className="h-16 w-16 rounded-xl object-cover shrink-0 border border-black/10"
@@ -485,25 +501,29 @@ export default function PublicBioPage() {
       {/* Footer Area: Free = 2 existing options + 3rd "Support TAP9JA ❤️" option | Pro = 1 bold "Create your own free link ✨" option */}
       {showWatermark ? (
         <footer className="mt-6 pb-4 text-center w-full max-w-[480px] mx-auto">
-          <div className={`inline-flex flex-wrap items-center justify-center gap-x-2 gap-y-1.5 text-xs font-medium ${theme.textMuted}`}>
+          <div className="inline-flex flex-wrap items-center justify-center gap-x-2.5 gap-y-2 text-xs sm:text-[13px] font-bold text-slate-950">
             <Link
               to="/"
-              className="hover:underline underline-offset-4 transition-opacity"
+              className="text-slate-950 font-bold underline decoration-slate-950/70 decoration-[1.5px] underline-offset-4 hover:decoration-slate-950 hover:opacity-75 transition-opacity"
             >
               Made with TAP9JA.com
             </Link>
-            <span aria-hidden="true">·</span>
+            <span aria-hidden="true" className="text-slate-950/50 font-bold select-none">
+              ·
+            </span>
             <Link
               to="/register"
-              className="hover:underline underline-offset-4 transition-opacity"
+              className="text-slate-950 font-bold underline decoration-slate-950/70 decoration-[1.5px] underline-offset-4 hover:decoration-slate-950 hover:opacity-75 transition-opacity"
             >
               Create your own free link
             </Link>
-            <span aria-hidden="true">·</span>
+            <span aria-hidden="true" className="text-slate-950/50 font-bold select-none">
+              ·
+            </span>
             <button
               type="button"
               onClick={() => setSupportTap9jaOpen(true)}
-              className="font-semibold hover:underline underline-offset-4 transition-opacity cursor-pointer"
+              className="text-slate-950 font-bold underline decoration-slate-950/70 decoration-[1.5px] underline-offset-4 hover:decoration-slate-950 hover:opacity-75 transition-opacity cursor-pointer"
             >
               Support TAP9JA ❤️
             </button>

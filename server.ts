@@ -47,9 +47,42 @@ const ephemeralJwtSecret = crypto.randomBytes(32).toString('hex');
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   const port = 3000;
   const dbPath = path.resolve(process.cwd(), 'data', 'tap9ja.db');
   const dbAdapter = createSqliteD1Adapter(dbPath);
+
+  // Security headers (preserve iframe compatibility for AI Studio preview) & block sensitive scanner probes
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+    const reqPath = (req.path || '/').toLowerCase();
+    const isSensitiveProbe =
+      reqPath.startsWith('/.env') ||
+      reqPath.startsWith('/.git') ||
+      reqPath.startsWith('/data/') ||
+      reqPath === '/data' ||
+      reqPath.startsWith('/functions/') ||
+      reqPath === '/server.ts' ||
+      reqPath === '/wrangler.toml' ||
+      reqPath === '/package.json' ||
+      reqPath === '/bun.lock' ||
+      reqPath === '/package-lock.json' ||
+      reqPath === '/tsconfig.json' ||
+      reqPath.endsWith('.db') ||
+      reqPath.endsWith('.db-wal') ||
+      reqPath.endsWith('.db-shm') ||
+      reqPath.endsWith('.sqlite') ||
+      reqPath.endsWith('.sqlite3');
+
+    if (isSensitiveProbe) {
+      res.status(404).type('text/plain').send('Not Found');
+      return;
+    }
+    next();
+  });
 
   const envBindings: EnvBindings = {
     DB: dbAdapter,

@@ -93,16 +93,36 @@ export function detectPlatform(rawUrl: string): PlatformId {
   return 'custom';
 }
 
+export function sanitizeExternalUrl(rawUrl: string | null | undefined): string {
+  const cleaned = (rawUrl || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (!cleaned) return '';
+  if (/^(javascript|data|vbscript|file):/i.test(cleaned)) {
+    return '';
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (
+      parsed.protocol === 'http:' ||
+      parsed.protocol === 'https:' ||
+      parsed.protocol === 'mailto:' ||
+      parsed.protocol === 'tel:'
+    ) {
+      return cleaned;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 export function normalizeLinkUrl(rawUrl: string): string {
-  const trimmed = (rawUrl || '').trim();
+  const trimmed = (rawUrl || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
   if (!trimmed) return '';
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('mailto:') ||
-    trimmed.startsWith('tel:')
-  ) {
-    return trimmed;
+  if (/^(javascript|data|vbscript|file):/i.test(trimmed)) {
+    return '';
+  }
+  if (/^(https?:\/\/|mailto:|tel:)/i.test(trimmed)) {
+    return sanitizeExternalUrl(trimmed);
   }
   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
     return `mailto:${trimmed}`;
@@ -110,7 +130,7 @@ export function normalizeLinkUrl(rawUrl: string): string {
   if (/^\+?[0-9\s-]{7,18}$/.test(trimmed)) {
     return `tel:${trimmed.replace(/\s+/g, '')}`;
   }
-  return `https://${trimmed}`;
+  return sanitizeExternalUrl(`https://${trimmed}`);
 }
 
 export function parseYouTubeEmbed(rawUrl: string): string | null {

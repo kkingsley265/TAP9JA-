@@ -1,5 +1,6 @@
 import { ArrowRight, Clock, Crown, Sparkles } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { sanitizeExternalUrl } from '../shared/platforms';
 import { AdCodeSlot } from './AdCodeSlot';
 import { BrandMark } from './BrandMark';
 
@@ -113,7 +114,7 @@ export function FreePlanAdModal({
                 </button>
               ) : (
                 <a
-                  href={targetUrl || '#'}
+                  href={sanitizeExternalUrl(targetUrl) || '#'}
                   target="_blank"
                   rel="noopener noreferrer"
                   onClick={() => onContinue?.()}
