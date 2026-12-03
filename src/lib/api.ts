@@ -79,6 +79,66 @@ export interface PublicProduct {
   cover_url: string;
   preview_url?: string;
   sales_count: number;
+  has_delivery_link?: boolean;
+}
+
+export interface PublicPromoProduct {
+  id: string;
+  title: string;
+  target_url: string;
+  media_type: 'image' | 'video';
+  media_url: string;
+}
+
+export interface PublicPromoConfig {
+  enabled: boolean;
+  cooldownSeconds: number;
+  products: PublicPromoProduct[];
+}
+
+export interface AdminPromoProductRecord {
+  id: string;
+  title: string;
+  target_url: string;
+  media_type: 'image' | 'video';
+  media_url: string;
+  is_active: boolean;
+  position: number;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  today_impressions: number;
+  today_clicks: number;
+  week_impressions: number;
+  week_clicks: number;
+  month_impressions: number;
+  month_clicks: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminPromoOverview {
+  enabled: boolean;
+  cooldownSeconds: number;
+  maxProducts: number;
+  updatedAt: string | null;
+  summary: {
+    totalProducts: number;
+    activeProducts: number;
+    totalImpressions: number;
+    totalClicks: number;
+    overallCtr: number;
+    today: { impressions: number; clicks: number };
+    week: { impressions: number; clicks: number };
+    month: { impressions: number; clicks: number };
+  };
+  dailySeries: Array<{
+    date: string;
+    label: string;
+    impressions: number;
+    clicks: number;
+  }>;
+  products: AdminPromoProductRecord[];
 }
 
 export interface ProductSaleRecord {

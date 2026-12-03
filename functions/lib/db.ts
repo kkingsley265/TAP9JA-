@@ -164,6 +164,29 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_platform_supports_time ON platform_supports (created_at)`,
+  `CREATE TABLE IF NOT EXISTS admin_promo_products (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    target_url TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    media_url TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0,
+    impressions INTEGER NOT NULL DEFAULT 0,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS admin_promo_events (
+    id TEXT PRIMARY KEY,
+    product_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    creator_username TEXT NOT NULL DEFAULT '',
+    source_context TEXT NOT NULL DEFAULT '',
+    event_date TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_admin_promo_events_time ON admin_promo_events (event_type, event_date, product_id)`,
 ];
 
 let schemaInitialized = false;

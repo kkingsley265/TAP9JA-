@@ -11,8 +11,9 @@ import {
   ShoppingBag,
   Zap,
 } from 'lucide-react';
-import { useEffect, useState, type MouseEvent } from 'react';
+import { useCallback, useEffect, useState, type MouseEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { AdminPromoModal } from '../components/AdminPromoModal';
 import { Avatar } from '../components/Avatar';
 import { BrandMark } from '../components/BrandMark';
 import { FreePlanAdModal } from '../components/FreePlanAdModal';
@@ -21,7 +22,13 @@ import { QrModal } from '../components/QrModal';
 import { StoreBuyModal } from '../components/StoreBuyModal';
 import { SupportTap9jaModal } from '../components/SupportTap9jaModal';
 import { TipModal } from '../components/TipModal';
-import { apiFetch, type PublicBioResponse, type PublicProduct } from '../lib/api';
+import {
+  apiFetch,
+  type PublicBioResponse,
+  type PublicProduct,
+  type PublicPromoConfig,
+  type PublicPromoProduct,
+} from '../lib/api';
 import {
   formatNairaFromKobo,
   isProActive,
@@ -48,13 +55,21 @@ export default function PublicBioPage() {
   const [selectedProduct, setSelectedProduct] = useState<PublicProduct | null>(null);
   const [copiedShare, setCopiedShare] = useState(false);
   const [adConfig, setAdConfig] = useState<{ adsEnabled: boolean; adCode: string } | null>(null);
+  const [promoConfig, setPromoConfig] = useState<PublicPromoConfig | null>(null);
   const [pendingLink, setPendingLink] = useState<{ id: string; title: string; url: string } | null>(null);
+  const [activePromoTarget, setActivePromoTarget] = useState<
+    | { kind: 'link'; link: { id: string; title: string; url: string }; promoProduct: PublicPromoProduct }
+    | { kind: 'store'; product: PublicProduct; promoProduct: PublicPromoProduct }
+    | null
+  >(null);
 
   useEffect(() => {
     setLoading(true);
     setError('');
     setAdConfig(null);
+    setPromoConfig(null);
     setPendingLink(null);
+    setActivePromoTarget(null);
     setSelectedProduct(null);
     setSupportTap9jaOpen(false);
     apiFetch<PublicBioResponse>(
@@ -75,6 +90,12 @@ export default function PublicBioPage() {
             cache: 'no-store',
           })
             .then(setAdConfig)
+            .catch(() => {});
+          apiFetch<PublicPromoConfig>('/api/promo/config', {
+            authMode: 'none',
+            cache: 'no-store',
+          })
+            .then(setPromoConfig)
             .catch(() => {});
         }
       })
@@ -97,13 +118,71 @@ export default function PublicBioPage() {
     }
   };
 
+  const trackPromoEvent = useCallback(
+    (productId: string, eventType: 'impression' | 'click', sourceContext: 'link' | 'store') => {
+      try {
+        fetch('/api/public/promo/event', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            productId,
+            eventType,
+            creatorUsername: username,
+            sourceContext,
+          }),
+          keepalive: true,
+        }).catch(() => {});
+      } catch {
+        // ignore tracking failure
+      }
+    },
+    [username]
+  );
+
+  const pickNextPromoProduct = (): PublicPromoProduct | null => {
+    if (!promoConfig?.enabled || !promoConfig.products || promoConfig.products.length === 0) {
+      return null;
+    }
+    const cooldownMs = Math.max(0, promoConfig.cooldownSeconds ?? 15) * 1000;
+    const lastKey = 'tap9ja_admin_promo_last_at';
+    const cursorKey = 'tap9ja_admin_promo_cursor';
+    try {
+      if (cooldownMs > 0) {
+        const lastAt = Number(window.localStorage.getItem(lastKey) || 0);
+        if (Number.isFinite(lastAt) && lastAt > 0 && Date.now() - lastAt < cooldownMs) {
+          return null;
+        }
+      }
+      const rawCursor = Number(window.localStorage.getItem(cursorKey) || 0);
+      const safeCursor = Number.isFinite(rawCursor) && rawCursor >= 0 ? Math.floor(rawCursor) : 0;
+      const list = promoConfig.products;
+      const picked = list[safeCursor % list.length];
+      window.localStorage.setItem(cursorKey, String((safeCursor + 1) % list.length));
+      return picked;
+    } catch {
+      return promoConfig.products[0] || null;
+    }
+  };
+
   const handleCreatorLinkAction = (
     e: MouseEvent<HTMLAnchorElement>,
     link: { id: string; title: string; url: string },
     hasActivePro: boolean,
     creatorUsername: string
   ) => {
-    if (hasActivePro || !adConfig?.adsEnabled) {
+    if (hasActivePro) {
+      handleLinkClick(link.id);
+      return;
+    }
+
+    const promoProduct = pickNextPromoProduct();
+    if (promoProduct) {
+      e.preventDefault();
+      setActivePromoTarget({ kind: 'link', link, promoProduct });
+      return;
+    }
+
+    if (!adConfig?.adsEnabled) {
       handleLinkClick(link.id);
       return;
     }
@@ -126,6 +205,52 @@ export default function PublicBioPage() {
 
     e.preventDefault();
     setPendingLink({ id: link.id, title: link.title, url: link.url });
+  };
+
+  const handleStoreBuyClick = (product: PublicProduct, hasActivePro: boolean) => {
+    if (!hasActivePro && product.has_delivery_link !== false) {
+      const promoProduct = pickNextPromoProduct();
+      if (promoProduct) {
+        setActivePromoTarget({ kind: 'store', product, promoProduct });
+        return;
+      }
+    }
+    setSelectedProduct(product);
+  };
+
+  const handlePromoImpression = useCallback(
+    (promoProd: PublicPromoProduct) => {
+      const src = activePromoTarget?.kind === 'store' ? 'store' : 'link';
+      trackPromoEvent(promoProd.id, 'impression', src);
+    },
+    [activePromoTarget?.kind, trackPromoEvent]
+  );
+
+  const handlePromoClick = useCallback(
+    (promoProd: PublicPromoProduct) => {
+      const src = activePromoTarget?.kind === 'store' ? 'store' : 'link';
+      trackPromoEvent(promoProd.id, 'click', src);
+    },
+    [activePromoTarget?.kind, trackPromoEvent]
+  );
+
+  const handleContinueAfterPromo = () => {
+    if (!activePromoTarget) return;
+    try {
+      window.localStorage.setItem('tap9ja_admin_promo_last_at', String(Date.now()));
+    } catch {
+      // ignore storage errors
+    }
+
+    if (activePromoTarget.kind === 'link') {
+      handleLinkClick(activePromoTarget.link.id);
+      setActivePromoTarget(null);
+      return;
+    }
+
+    const nextProduct = activePromoTarget.product;
+    setActivePromoTarget(null);
+    setSelectedProduct(nextProduct);
   };
 
   const handleContinueAfterAd = () => {
@@ -459,7 +584,7 @@ export default function PublicBioPage() {
                         </span>
                         <button
                           type="button"
-                          onClick={() => setSelectedProduct(product)}
+                          onClick={() => handleStoreBuyClick(product, hasActivePro)}
                           className={`h-9 px-4 text-xs font-bold inline-flex items-center gap-1.5 transition-all ${theme.ctaBg}`}
                         >
                           <ShoppingBag className="h-3.5 w-3.5" />
@@ -576,6 +701,20 @@ export default function PublicBioPage() {
           targetLinkTitle={pendingLink?.title}
           targetUrl={pendingLink?.url}
           onContinue={handleContinueAfterAd}
+        />
+      )}
+      {!hasActivePro && activePromoTarget && (
+        <AdminPromoModal
+          open={Boolean(activePromoTarget)}
+          product={activePromoTarget.promoProduct}
+          destinationType={activePromoTarget.kind}
+          destinationLabel={
+            activePromoTarget.kind === 'link' ? activePromoTarget.link.title : activePromoTarget.product.title
+          }
+          destinationUrl={activePromoTarget.kind === 'link' ? activePromoTarget.link.url : undefined}
+          onImpression={handlePromoImpression}
+          onProductClick={handlePromoClick}
+          onContinue={handleContinueAfterPromo}
         />
       )}
     </div>

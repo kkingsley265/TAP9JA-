@@ -133,6 +133,25 @@ export function normalizeLinkUrl(rawUrl: string): string {
   return sanitizeExternalUrl(`https://${trimmed}`);
 }
 
+export const ADMIN_PROMO_MAX_PRODUCTS = 10;
+
+export function sanitizeHttpUrl(rawUrl: string | null | undefined): string {
+  const cleaned = (rawUrl || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (!cleaned) return '';
+  if (/^(javascript|data|vbscript|file|mailto|tel):/i.test(cleaned)) {
+    return '';
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 export function parseYouTubeEmbed(rawUrl: string): string | null {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return null;
@@ -165,6 +184,106 @@ export function parseYouTubeEmbed(rawUrl: string): string | null {
     return null;
   }
   return null;
+}
+
+export interface PromoVideoEmbedResult {
+  kind: 'iframe' | 'video';
+  src: string;
+  providerLabel: string;
+}
+
+export function parsePromoVideoEmbed(rawUrl: string | null | undefined): PromoVideoEmbedResult | null {
+  const safeUrl = sanitizeHttpUrl(rawUrl);
+  if (!safeUrl) return null;
+
+  try {
+    const parsed = new URL(safeUrl);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    const pathLower = parsed.pathname.toLowerCase();
+
+    const yt = parseYouTubeEmbed(safeUrl);
+    if (yt) {
+      const sep = yt.includes('?') ? '&' : '?';
+      return {
+        kind: 'iframe',
+        src: `${yt}${sep}autoplay=1&mute=1&playsinline=1&rel=0`,
+        providerLabel: 'YouTube',
+      };
+    }
+
+    if (host === 'vimeo.com' || host === 'player.vimeo.com') {
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      const videoId = host === 'player.vimeo.com' && parts[0] === 'video' ? parts[1] : parts[0];
+      if (videoId && /^\d+$/.test(videoId)) {
+        return {
+          kind: 'iframe',
+          src: `https://player.vimeo.com/video/${videoId}?autoplay=1&muted=1&playsinline=1`,
+          providerLabel: 'Vimeo',
+        };
+      }
+    }
+
+    if (host === 'loom.com' || host.endsWith('.loom.com')) {
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if ((parts[0] === 'share' || parts[0] === 'embed') && parts[1] && /^[a-zA-Z0-9_-]+$/.test(parts[1])) {
+        return {
+          kind: 'iframe',
+          src: `https://www.loom.com/embed/${parts[1]}?autoplay=1&muted=1`,
+          providerLabel: 'Loom',
+        };
+      }
+    }
+
+    if (host === 'drive.google.com') {
+      const match = parsed.pathname.match(/\/file\/d\/([^/]+)/);
+      if (match?.[1] && /^[a-zA-Z0-9_-]+$/.test(match[1])) {
+        return {
+          kind: 'iframe',
+          src: `https://drive.google.com/file/d/${match[1]}/preview`,
+          providerLabel: 'Google Drive',
+        };
+      }
+    }
+
+    if (host === 'streamable.com') {
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      const id = parts[0] === 'e' ? parts[1] : parts[0];
+      if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
+        return {
+          kind: 'iframe',
+          src: `https://streamable.com/e/${id}?autoplay=1&muted=1`,
+          providerLabel: 'Streamable',
+        };
+      }
+    }
+
+    if (host === 'tiktok.com' || host === 'm.tiktok.com') {
+      const match = parsed.pathname.match(/\/video\/(\d+)/);
+      if (match?.[1]) {
+        return {
+          kind: 'iframe',
+          src: `https://www.tiktok.com/embed/v2/${match[1]}`,
+          providerLabel: 'TikTok',
+        };
+      }
+    }
+
+    if (/\.(mp4|webm|ogg|mov|m4v)(\?.*)?$/i.test(pathLower)) {
+      return {
+        kind: 'video',
+        src: safeUrl,
+        providerLabel: 'Direct Video',
+      };
+    }
+
+    return {
+      kind: 'iframe',
+      src: safeUrl,
+      providerLabel: 'Video Embed',
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function parseSpotifyEmbed(rawUrl: string): string | null {

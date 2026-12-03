@@ -1,4 +1,5 @@
 import {
+  ADMIN_PROMO_MAX_PRODUCTS,
   detectPlatform,
   isPremiumTheme,
   isProActive,
@@ -10,6 +11,7 @@ import {
   parseProductEmbed,
   PRODUCT_TYPES,
   resolveThemeId,
+  sanitizeHttpUrl,
   THEMES,
   type ProductType,
   type ThemeId,
@@ -90,6 +92,20 @@ interface ProductRow {
   external_url: string;
   is_active: number;
   sales_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface AdminPromoProductRow {
+  id: string;
+  title: string;
+  target_url: string;
+  media_type: string;
+  media_url: string;
+  is_active: number;
+  position: number;
+  impressions: number;
+  clicks: number;
   created_at: string;
   updated_at: string;
 }
@@ -907,6 +923,102 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       adsEnabled: true,
       adCode: codeRow?.value || '',
     });
+  }
+
+  // Public Admin Product Promo Config (active products + enabled switch + delay only; never exposes analytics or secrets)
+  if (method === 'GET' && path === '/api/promo/config') {
+    const [enabledRow, cooldownRow] = await Promise.all([
+      env.DB.prepare("SELECT value FROM app_settings WHERE key = 'admin_promo_enabled'").first<{ value: string }>(),
+      env.DB.prepare("SELECT value FROM app_settings WHERE key = 'admin_promo_cooldown_sec'").first<{ value: string }>(),
+    ]);
+
+    const enabled = enabledRow?.value === '1' || enabledRow?.value === 'true';
+    const rawCooldown = Number(cooldownRow?.value);
+    const cooldownSeconds =
+      Number.isFinite(rawCooldown) && rawCooldown >= 0 ? Math.min(3600, Math.round(rawCooldown)) : 15;
+
+    if (!enabled) {
+      return jsonResponse({ enabled: false, cooldownSeconds, products: [] });
+    }
+
+    const promoRes = await env.DB.prepare(
+      `SELECT id, title, target_url, media_type, media_url
+       FROM admin_promo_products
+       WHERE is_active = 1
+       ORDER BY position ASC, created_at ASC
+       LIMIT ?`
+    )
+      .bind(ADMIN_PROMO_MAX_PRODUCTS)
+      .all<{ id: string; title: string; target_url: string; media_type: string; media_url: string }>();
+
+    const safeProducts = promoRes.results
+      .map((p) => {
+        const safeTarget = sanitizeHttpUrl(p.target_url);
+        const safeMedia = sanitizeHttpUrl(p.media_url);
+        const mediaType = p.media_type === 'video' ? 'video' : 'image';
+        if (!safeTarget || !safeMedia) return null;
+        return {
+          id: p.id,
+          title: p.title,
+          target_url: safeTarget,
+          media_type: mediaType,
+          media_url: safeMedia,
+        };
+      })
+      .filter((p): p is NonNullable<typeof p> => p !== null);
+
+    return jsonResponse({
+      enabled: safeProducts.length > 0,
+      cooldownSeconds,
+      products: safeProducts,
+    });
+  }
+
+  // Public Admin Promo Impression / Click tracking
+  if (method === 'POST' && path === '/api/public/promo/event') {
+    const body = await parseJsonBody<{
+      productId?: string;
+      eventType?: string;
+      creatorUsername?: string;
+      sourceContext?: string;
+    }>(req);
+    if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+    const productId = (body.productId || '').trim().slice(0, 64);
+    const eventType = body.eventType === 'click' ? 'click' : body.eventType === 'impression' ? 'impression' : '';
+    const sourceContext = body.sourceContext === 'store' ? 'store' : body.sourceContext === 'link' ? 'link' : '';
+    const creatorUsername = (body.creatorUsername || '').trim().toLowerCase().slice(0, 40);
+
+    if (!productId || !eventType) {
+      return jsonResponse({ error: 'Valid productId and eventType are required.' }, 400);
+    }
+
+    const existing = await env.DB.prepare('SELECT id FROM admin_promo_products WHERE id = ?')
+      .bind(productId)
+      .first<{ id: string }>();
+    if (!existing) {
+      return jsonResponse({ error: 'Promo product not found.' }, 404);
+    }
+
+    const nowIso = new Date().toISOString();
+    const eventDate = nowIso.slice(0, 10);
+
+    if (eventType === 'click') {
+      await env.DB.prepare('UPDATE admin_promo_products SET clicks = clicks + 1 WHERE id = ?').bind(productId).run();
+    } else {
+      await env.DB.prepare('UPDATE admin_promo_products SET impressions = impressions + 1 WHERE id = ?')
+        .bind(productId)
+        .run();
+    }
+
+    await env.DB.prepare(
+      `INSERT INTO admin_promo_events (id, product_id, event_type, creator_username, source_context, event_date, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(generateId(), productId, eventType, creatorUsername, sourceContext, eventDate, nowIso)
+      .run();
+
+    return jsonResponse({ ok: true });
   }
 
   // Live username availability check
@@ -1938,10 +2050,10 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       .bind(user.id)
       .all<{ id: string; title: string; url: string; platform: string; position: number; clicks: number }>();
 
-    // CRITICAL: NEVER select external_url on public profile endpoint!
+    // CRITICAL: NEVER return external_url on public profile endpoint!
     // Enforce Free limits: max 5 links, max 3 oldest active products, 2 ugly free themes, max 1 music embed, watermark visible
     const productsRes = await env.DB.prepare(
-      'SELECT id, title, description, price_kobo, product_type, cover_url, preview_url, sales_count, created_at FROM products WHERE user_id = ? AND is_active = 1 ORDER BY created_at ASC'
+      'SELECT id, title, description, price_kobo, product_type, cover_url, preview_url, external_url, sales_count, created_at FROM products WHERE user_id = ? AND is_active = 1 ORDER BY created_at ASC'
     )
       .bind(user.id)
       .all<{
@@ -1952,6 +2064,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         product_type: string;
         cover_url: string;
         preview_url: string;
+        external_url: string;
         sales_count: number;
         created_at: string;
       }>();
@@ -1989,6 +2102,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         cover_url: p.cover_url,
         preview_url: p.preview_url || '',
         sales_count: Number(p.sales_count || 0),
+        has_delivery_link: Boolean(p.external_url && p.external_url.trim()),
       })),
     });
   }
@@ -2868,6 +2982,330 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         adCode,
         updatedAt: nowIso,
       });
+    }
+
+    // Admin Product Promo Settings (Master ON/OFF switch + delay)
+    if (method === 'PUT' && path === '/api/admin/promo-settings') {
+      const body = await parseJsonBody<{ enabled?: boolean; cooldownSeconds?: number }>(req);
+      if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+      const enabled = Boolean(body.enabled);
+      const rawCooldown = Number(body.cooldownSeconds);
+      const cooldownSeconds =
+        Number.isFinite(rawCooldown) && rawCooldown >= 0 ? Math.min(3600, Math.round(rawCooldown)) : 15;
+      const nowIso = new Date().toISOString();
+
+      await env.DB.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('admin_promo_enabled', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+        .bind(enabled ? '1' : '0', nowIso)
+        .run();
+
+      await env.DB.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('admin_promo_cooldown_sec', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+        .bind(String(cooldownSeconds), nowIso)
+        .run();
+
+      return jsonResponse({
+        enabled,
+        cooldownSeconds,
+        updatedAt: nowIso,
+      });
+    }
+
+    // Admin Product Promo Overview, Products & Full Click/Impression Analytics
+    if (method === 'GET' && path === '/api/admin/promo-products') {
+      const [enabledRow, cooldownRow, productsRes] = await Promise.all([
+        env.DB.prepare("SELECT value, updated_at FROM app_settings WHERE key = 'admin_promo_enabled'")
+          .first<{ value: string; updated_at: string }>(),
+        env.DB.prepare("SELECT value, updated_at FROM app_settings WHERE key = 'admin_promo_cooldown_sec'")
+          .first<{ value: string; updated_at: string }>(),
+        env.DB.prepare(
+          'SELECT * FROM admin_promo_products ORDER BY position ASC, created_at ASC'
+        ).all<AdminPromoProductRow>(),
+      ]);
+
+      const enabled = enabledRow?.value === '1' || enabledRow?.value === 'true';
+      const rawCooldown = Number(cooldownRow?.value);
+      const cooldownSeconds =
+        Number.isFinite(rawCooldown) && rawCooldown >= 0 ? Math.min(3600, Math.round(rawCooldown)) : 15;
+
+      const nowMs = Date.now();
+      const todayStr = new Date(nowMs).toISOString().slice(0, 10);
+      const weekStartStr = new Date(nowMs - 6 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const monthStartStr = new Date(nowMs - 29 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+      const perProdEventsRes = await env.DB.prepare(
+        `SELECT
+           product_id,
+           COALESCE(SUM(CASE WHEN event_type = 'impression' AND event_date = ? THEN 1 ELSE 0 END), 0) as today_impressions,
+           COALESCE(SUM(CASE WHEN event_type = 'click' AND event_date = ? THEN 1 ELSE 0 END), 0) as today_clicks,
+           COALESCE(SUM(CASE WHEN event_type = 'impression' AND event_date >= ? THEN 1 ELSE 0 END), 0) as week_impressions,
+           COALESCE(SUM(CASE WHEN event_type = 'click' AND event_date >= ? THEN 1 ELSE 0 END), 0) as week_clicks,
+           COALESCE(SUM(CASE WHEN event_type = 'impression' AND event_date >= ? THEN 1 ELSE 0 END), 0) as month_impressions,
+           COALESCE(SUM(CASE WHEN event_type = 'click' AND event_date >= ? THEN 1 ELSE 0 END), 0) as month_clicks
+         FROM admin_promo_events
+         WHERE event_date >= ?
+         GROUP BY product_id`
+      )
+        .bind(todayStr, todayStr, weekStartStr, weekStartStr, monthStartStr, monthStartStr, monthStartStr)
+        .all<{
+          product_id: string;
+          today_impressions: number;
+          today_clicks: number;
+          week_impressions: number;
+          week_clicks: number;
+          month_impressions: number;
+          month_clicks: number;
+        }>();
+
+      const perProdMap = new Map(perProdEventsRes.results.map((r) => [r.product_id, r]));
+
+      // Daily series for the last 14 days
+      const days14: string[] = [];
+      for (let i = 13; i >= 0; i--) {
+        days14.push(new Date(nowMs - i * 24 * 60 * 60 * 1000).toISOString().slice(0, 10));
+      }
+
+      const dailyRes = await env.DB.prepare(
+        `SELECT
+           event_date,
+           COALESCE(SUM(CASE WHEN event_type = 'impression' THEN 1 ELSE 0 END), 0) as impressions,
+           COALESCE(SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END), 0) as clicks
+         FROM admin_promo_events
+         WHERE event_date >= ?
+         GROUP BY event_date`
+      )
+        .bind(days14[0])
+        .all<{ event_date: string; impressions: number; clicks: number }>();
+
+      const dailyMap = new Map(dailyRes.results.map((r) => [r.event_date, r]));
+      const dailySeries = days14.map((date) => {
+        const found = dailyMap.get(date);
+        return {
+          date,
+          label: new Date(`${date}T00:00:00Z`).toLocaleDateString('en-NG', {
+            month: 'short',
+            day: 'numeric',
+            timeZone: 'UTC',
+          }),
+          impressions: Number(found?.impressions ?? 0),
+          clicks: Number(found?.clicks ?? 0),
+        };
+      });
+
+      let totalImpressions = 0;
+      let totalClicks = 0;
+      let todayImp = 0;
+      let todayClk = 0;
+      let weekImp = 0;
+      let weekClk = 0;
+      let monthImp = 0;
+      let monthClk = 0;
+      let activeProducts = 0;
+
+      const products = productsRes.results.map((p) => {
+        const impressions = Number(p.impressions || 0);
+        const clicks = Number(p.clicks || 0);
+        const ctr = impressions > 0 ? Math.round((clicks / impressions) * 1000) / 10 : 0;
+        const ev = perProdMap.get(p.id);
+        const tImp = Number(ev?.today_impressions ?? 0);
+        const tClk = Number(ev?.today_clicks ?? 0);
+        const wImp = Number(ev?.week_impressions ?? 0);
+        const wClk = Number(ev?.week_clicks ?? 0);
+        const mImp = Number(ev?.month_impressions ?? 0);
+        const mClk = Number(ev?.month_clicks ?? 0);
+
+        totalImpressions += impressions;
+        totalClicks += clicks;
+        todayImp += tImp;
+        todayClk += tClk;
+        weekImp += wImp;
+        weekClk += wClk;
+        monthImp += mImp;
+        monthClk += mClk;
+        if (p.is_active === 1) activeProducts += 1;
+
+        return {
+          id: p.id,
+          title: p.title,
+          target_url: p.target_url,
+          media_type: p.media_type === 'video' ? 'video' : 'image',
+          media_url: p.media_url,
+          is_active: p.is_active === 1,
+          position: Number(p.position || 0),
+          impressions,
+          clicks,
+          ctr,
+          today_impressions: tImp,
+          today_clicks: tClk,
+          week_impressions: wImp,
+          week_clicks: wClk,
+          month_impressions: mImp,
+          month_clicks: mClk,
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        };
+      });
+
+      const overallCtr = totalImpressions > 0 ? Math.round((totalClicks / totalImpressions) * 1000) / 10 : 0;
+
+      return jsonResponse({
+        enabled,
+        cooldownSeconds,
+        maxProducts: ADMIN_PROMO_MAX_PRODUCTS,
+        updatedAt: cooldownRow?.updated_at || enabledRow?.updated_at || null,
+        summary: {
+          totalProducts: products.length,
+          activeProducts,
+          totalImpressions,
+          totalClicks,
+          overallCtr,
+          today: { impressions: todayImp, clicks: todayClk },
+          week: { impressions: weekImp, clicks: weekClk },
+          month: { impressions: monthImp, clicks: monthClk },
+        },
+        dailySeries,
+        products,
+      });
+    }
+
+    // Create Admin Promo Product (Max 10)
+    if (method === 'POST' && path === '/api/admin/promo-products') {
+      const body = await parseJsonBody<{
+        title?: string;
+        targetUrl?: string;
+        mediaType?: string;
+        mediaUrl?: string;
+        isActive?: boolean;
+      }>(req);
+      if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+      const countRow = await env.DB.prepare('SELECT COUNT(*) as total FROM admin_promo_products').first<{
+        total: number;
+      }>();
+      if ((countRow?.total ?? 0) >= ADMIN_PROMO_MAX_PRODUCTS) {
+        return jsonResponse(
+          { error: `Maximum of ${ADMIN_PROMO_MAX_PRODUCTS} admin products allowed. Delete one before adding another.` },
+          400
+        );
+      }
+
+      const targetUrl = sanitizeHttpUrl(body.targetUrl);
+      if (!targetUrl) {
+        return jsonResponse({ error: 'Product Link is compulsory and must be a valid https:// or http:// URL.' }, 400);
+      }
+
+      const mediaType = body.mediaType === 'video' ? 'video' : body.mediaType === 'image' ? 'image' : '';
+      if (!mediaType) {
+        return jsonResponse({ error: 'Select either Image or Video display type.' }, 400);
+      }
+
+      const mediaUrl = sanitizeHttpUrl(body.mediaUrl);
+      if (!mediaUrl) {
+        return jsonResponse(
+          { error: `Enter a valid https:// or http:// embed link for your ${mediaType}.` },
+          400
+        );
+      }
+
+      let hostnameFallback = 'Offer';
+      try {
+        hostnameFallback = new URL(targetUrl).hostname.replace(/^www\./, '');
+      } catch {
+        hostnameFallback = 'Offer';
+      }
+      const rawTitle = (body.title || '').trim().slice(0, 100);
+      const title = rawTitle || `Product #${(countRow?.total ?? 0) + 1} (${hostnameFallback})`;
+
+      const maxPosRow = await env.DB.prepare('SELECT COALESCE(MAX(position), -1) as maxPos FROM admin_promo_products')
+        .first<{ maxPos: number }>();
+      const position = (maxPosRow?.maxPos ?? -1) + 1;
+      const isActive = body.isActive === false ? 0 : 1;
+      const nowIso = new Date().toISOString();
+      const id = generateId();
+
+      await env.DB.prepare(
+        `INSERT INTO admin_promo_products (
+          id, title, target_url, media_type, media_url, is_active, position, impressions, clicks, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
+      )
+        .bind(id, title, targetUrl, mediaType, mediaUrl, isActive, position, nowIso, nowIso)
+        .run();
+
+      return jsonResponse({ id, title, created_at: nowIso }, 201);
+    }
+
+    // Update or Delete Admin Promo Product
+    const promoMatch = path.match(/^\/api\/admin\/promo-products\/([^/]+)$/);
+    if (promoMatch) {
+      const promoId = promoMatch[1];
+      const existing = await env.DB.prepare('SELECT * FROM admin_promo_products WHERE id = ?')
+        .bind(promoId)
+        .first<AdminPromoProductRow>();
+      if (!existing) return jsonResponse({ error: 'Promo product not found' }, 404);
+
+      if (method === 'PUT') {
+        const body = await parseJsonBody<{
+          title?: string;
+          targetUrl?: string;
+          mediaType?: string;
+          mediaUrl?: string;
+          isActive?: boolean;
+        }>(req);
+        if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+        const targetUrl = body.targetUrl !== undefined ? sanitizeHttpUrl(body.targetUrl) : existing.target_url;
+        if (!targetUrl) {
+          return jsonResponse({ error: 'Product Link is compulsory and must be a valid https:// or http:// URL.' }, 400);
+        }
+
+        const mediaType =
+          body.mediaType !== undefined
+            ? body.mediaType === 'video'
+              ? 'video'
+              : body.mediaType === 'image'
+                ? 'image'
+                : ''
+            : existing.media_type;
+        if (!mediaType) {
+          return jsonResponse({ error: 'Select either Image or Video display type.' }, 400);
+        }
+
+        const mediaUrl = body.mediaUrl !== undefined ? sanitizeHttpUrl(body.mediaUrl) : existing.media_url;
+        if (!mediaUrl) {
+          return jsonResponse(
+            { error: `Enter a valid https:// or http:// embed link for your ${mediaType}.` },
+            400
+          );
+        }
+
+        const title =
+          body.title !== undefined
+            ? body.title.trim().slice(0, 100) || existing.title
+            : existing.title;
+        const isActive = body.isActive !== undefined ? (body.isActive ? 1 : 0) : existing.is_active;
+        const nowIso = new Date().toISOString();
+
+        await env.DB.prepare(
+          `UPDATE admin_promo_products
+           SET title = ?, target_url = ?, media_type = ?, media_url = ?, is_active = ?, updated_at = ?
+           WHERE id = ?`
+        )
+          .bind(title, targetUrl, mediaType, mediaUrl, isActive, nowIso, promoId)
+          .run();
+
+        return jsonResponse({ updated: true });
+      }
+
+      if (method === 'DELETE') {
+        await env.DB.prepare('DELETE FROM admin_promo_events WHERE product_id = ?').bind(promoId).run();
+        await env.DB.prepare('DELETE FROM admin_promo_products WHERE id = ?').bind(promoId).run();
+        return jsonResponse({ deleted: true });
+      }
     }
   }
 

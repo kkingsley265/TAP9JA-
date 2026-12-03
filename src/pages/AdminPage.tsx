@@ -7,6 +7,7 @@ import {
   Loader2,
   LogOut,
   Megaphone,
+  MousePointerClick,
   Palette,
   Search,
   ShieldCheck,
@@ -17,12 +18,19 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
+import { AdminPromoManager } from '../components/AdminPromoManager';
 import { BrandMark } from '../components/BrandMark';
 import { PasswordInput } from '../components/PasswordInput';
-import { apiFetch, getAdminToken, setAdminToken, type UserProfile } from '../lib/api';
+import {
+  apiFetch,
+  getAdminToken,
+  setAdminToken,
+  type AdminPromoOverview,
+  type UserProfile,
+} from '../lib/api';
 import { formatNairaFromKobo, PRODUCT_TYPES, THEMES, type ProductType, type ThemeId } from '../shared/platforms';
 
-type AdminTab = 'stats' | 'users' | 'products' | 'tips' | 'payouts' | 'pro' | 'ads';
+type AdminTab = 'stats' | 'users' | 'products' | 'tips' | 'payouts' | 'pro' | 'ads' | 'promo';
 
 interface AdminOverview {
   stats: {
@@ -130,20 +138,25 @@ export default function AdminPage() {
   const [adUpdatedAt, setAdUpdatedAt] = useState<string | null>(null);
   const [savingAds, setSavingAds] = useState(false);
 
+  // Admin Product Promo & Analytics state
+  const [promoData, setPromoData] = useState<AdminPromoOverview | null>(null);
+
   const loadOverview = useCallback(async () => {
     if (!getAdminToken()) return;
     setLoading(true);
     try {
-      const [res, adRes] = await Promise.all([
+      const [res, adRes, promoRes] = await Promise.all([
         apiFetch<AdminOverview>('/api/admin/overview', { authMode: 'admin' }),
         apiFetch<{ adsEnabled: boolean; adCode: string; updatedAt: string | null }>('/api/admin/ad-settings', {
           authMode: 'admin',
         }),
+        apiFetch<AdminPromoOverview>('/api/admin/promo-products', { authMode: 'admin' }),
       ]);
       setData(res);
       setAdsEnabled(adRes.adsEnabled);
       setAdCode(adRes.adCode);
       setAdUpdatedAt(adRes.updatedAt);
+      setPromoData(promoRes);
     } catch {
       setAdminToken(null);
       setToken(null);
@@ -384,6 +397,11 @@ export default function AdminPage() {
             { id: 'payouts' as AdminTab, label: `Payouts (${data?.payoutQueue.length ?? 0})`, icon: Wallet },
             { id: 'pro' as AdminTab, label: 'Pro Payments', icon: Crown },
             { id: 'ads' as AdminTab, label: 'Ad Settings', icon: Megaphone },
+            {
+              id: 'promo' as AdminTab,
+              label: `Product Promo (${promoData?.products.length ?? 0}/10)`,
+              icon: MousePointerClick,
+            },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -1016,6 +1034,15 @@ export default function AdminPage() {
                   </button>
                 </div>
               </form>
+            )}
+
+            {/* TAB G: ADMIN PRODUCT PROMO & CLICK ANALYTICS */}
+            {tab === 'promo' && (
+              <AdminPromoManager
+                promoData={promoData}
+                onRefresh={loadOverview}
+                onMessage={setMessage}
+              />
             )}
           </>
         ) : null}
