@@ -203,9 +203,9 @@ export function AdminPromoModal({
                 src={videoEmbed.src}
                 title={product.title}
                 className="w-full h-full rounded-xl border-0 bg-black"
-                allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                referrerPolicy="strict-origin-when-cross-origin"
                 allowFullScreen
-                referrerPolicy="no-referrer"
               />
             </div>
           </div>
