@@ -33,6 +33,7 @@ export interface EnvBindings {
   PAYSTACK_PUBLIC_KEY?: string;
   PAYSTACK_SECRET_KEY?: string;
   JWT_SECRET?: string;
+  OWNER_EMAIL?: string;
   ADMIN_EMAIL?: string;
   ADMIN_PASSWORD?: string;
   PRO_PRICE?: string;
@@ -2678,7 +2679,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
   // Admin Login
   if (method === 'POST' && path === '/api/admin/login') {
-    const adminEmail = (env.ADMIN_EMAIL || '').trim().toLowerCase();
+    const adminEmail = (env.OWNER_EMAIL || env.ADMIN_EMAIL || '').trim().toLowerCase();
     const adminPassword = env.ADMIN_PASSWORD || '';
     if (!adminEmail || !adminPassword) {
       return jsonResponse(

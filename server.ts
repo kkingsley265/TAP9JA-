@@ -89,6 +89,7 @@ async function startServer() {
     PAYSTACK_PUBLIC_KEY: process.env.PAYSTACK_PUBLIC_KEY || '',
     PAYSTACK_SECRET_KEY: process.env.PAYSTACK_SECRET_KEY || '',
     JWT_SECRET: process.env.JWT_SECRET || ephemeralJwtSecret,
+    OWNER_EMAIL: process.env.OWNER_EMAIL || '',
     ADMIN_EMAIL: process.env.ADMIN_EMAIL || '',
     ADMIN_PASSWORD: process.env.ADMIN_PASSWORD || '',
     PRO_PRICE: process.env.PRO_PRICE || '1000',

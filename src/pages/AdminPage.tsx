@@ -169,6 +169,16 @@ export default function AdminPage() {
     if (token) loadOverview();
   }, [token, loadOverview]);
 
+  useEffect(() => {
+    const meta = document.createElement('meta');
+    meta.name = 'robots';
+    meta.content = 'noindex, nofollow';
+    document.head.appendChild(meta);
+    return () => {
+      document.head.removeChild(meta);
+    };
+  }, []);
+
   const handleAdminLogin = async (e: FormEvent) => {
     e.preventDefault();
     setLoginError('');
@@ -309,20 +319,24 @@ export default function AdminPage() {
             </span>
           </div>
 
-          <h1 className="text-2xl font-display font-bold">TAP9JA Admin Console</h1>
+          <h1 className="text-2xl font-display font-bold">TAP9JA Admin</h1>
           <p className="text-sm text-zinc-400 mt-1">
-            Sign in with the ADMIN_EMAIL and ADMIN_PASSWORD configured in Cloudflare Environment Variables.
+            Authorized administrator sign-in only.
           </p>
 
           <form onSubmit={handleAdminLogin} className="mt-6 space-y-4">
             <div>
-              <label className="block text-xs font-semibold text-zinc-300 mb-1.5">Admin Email</label>
+              <label htmlFor="admin-email" className="block text-xs font-semibold text-zinc-300 mb-1.5">
+                Admin Email
+              </label>
               <input
+                id="admin-email"
                 type="email"
                 required
+                autoComplete="username"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="admin@tap9ja.com"
+                placeholder="Enter admin email"
                 className="w-full h-11 px-4 rounded-2xl bg-zinc-950 border border-white/15 text-sm text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
               />
             </div>

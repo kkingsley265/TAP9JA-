@@ -244,10 +244,6 @@ export default function AuthPage({ mode }: AuthPageProps) {
         <Link to="/" className="hover:text-slate-800">
           Back to TAP9JA.com
         </Link>
-        <span className="mx-2">·</span>
-        <Link to="/admin" className="hover:text-slate-800">
-          Admin Console
-        </Link>
       </p>
     </div>
   );
