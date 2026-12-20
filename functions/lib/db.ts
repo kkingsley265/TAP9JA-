@@ -187,37 +187,86 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_admin_promo_events_time ON admin_promo_events (event_type, event_date, product_id)`,
+  `CREATE TABLE IF NOT EXISTS email_verifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    used INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_email_verifications_user ON email_verifications (user_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS device_tokens (
+    token_hash TEXT PRIMARY KEY,
+    first_user_id TEXT NOT NULL,
+    last_user_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS abuse_events (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    score_delta INTEGER NOT NULL,
+    score_after INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_abuse_events_user ON abuse_events (user_id, created_at)`,
 ];
 
-let schemaInitialized = false;
-let schemaPromise: Promise<void> | null = null;
+const initializedDbs = new WeakSet<D1DatabaseLike>();
+const initializingDbs = new WeakMap<D1DatabaseLike, Promise<void>>();
 
 export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
-  if (schemaInitialized) return;
-  if (schemaPromise) return schemaPromise;
+  if (initializedDbs.has(db)) return;
+  const inflight = initializingDbs.get(db);
+  if (inflight) return inflight;
 
-  schemaPromise = (async () => {
+  const promise = (async () => {
     for (const stmt of SCHEMA_STATEMENTS) {
       await db.prepare(stmt).run();
     }
     const userCols = await db.prepare('PRAGMA table_info(users)').all<{ name: string }>();
-    const hasThemeCol = userCols.results.some((c) => c.name === 'theme');
-    if (!hasThemeCol) {
-      await db.prepare("ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'free_theme_1'").run();
+    const existingUserColNames = new Set(userCols.results.map((c) => c.name));
+    const userMigrations: Array<[string, string]> = [
+      ['theme', "ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'free_theme_1'"],
+      // Existing live users default to email_verified = 1 so zero existing creators are locked out
+      ['email_verified', 'ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1'],
+      ['abuse_score', 'ALTER TABLE users ADD COLUMN abuse_score INTEGER NOT NULL DEFAULT 0'],
+      ['account_status', "ALTER TABLE users ADD COLUMN account_status TEXT NOT NULL DEFAULT 'normal'"],
+      ['abuse_reasons', "ALTER TABLE users ADD COLUMN abuse_reasons TEXT NOT NULL DEFAULT '[]'"],
+      ['fingerprint_hash', "ALTER TABLE users ADD COLUMN fingerprint_hash TEXT NOT NULL DEFAULT ''"],
+      ['ip_hash', "ALTER TABLE users ADD COLUMN ip_hash TEXT NOT NULL DEFAULT ''"],
+      ['device_token_hash', "ALTER TABLE users ADD COLUMN device_token_hash TEXT NOT NULL DEFAULT ''"],
+      ['last_login_at', 'ALTER TABLE users ADD COLUMN last_login_at TEXT DEFAULT NULL'],
+      ['last_login_device_hash', "ALTER TABLE users ADD COLUMN last_login_device_hash TEXT NOT NULL DEFAULT ''"],
+    ];
+    for (const [colName, alterSql] of userMigrations) {
+      if (!existingUserColNames.has(colName)) {
+        await db.prepare(alterSql).run();
+      }
     }
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_users_fp_hash ON users (fingerprint_hash)').run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_users_ip_created ON users (ip_hash, created_at)').run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_users_device_token ON users (device_token_hash)').run();
+
     const productCols = await db.prepare('PRAGMA table_info(products)').all<{ name: string }>();
     const hasPreviewUrlCol = productCols.results.some((c) => c.name === 'preview_url');
     if (!hasPreviewUrlCol) {
       await db.prepare("ALTER TABLE products ADD COLUMN preview_url TEXT NOT NULL DEFAULT ''").run();
     }
     await seedShowcaseCreatorsIfEmpty(db);
-    schemaInitialized = true;
+    initializedDbs.add(db);
   })();
 
+  initializingDbs.set(db, promise);
   try {
-    await schemaPromise;
+    await promise;
   } finally {
-    schemaPromise = null;
+    initializingDbs.delete(db);
   }
 }
 

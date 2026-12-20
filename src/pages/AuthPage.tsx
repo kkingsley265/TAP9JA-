@@ -4,6 +4,11 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { BrandMark } from '../components/BrandMark';
 import { PasswordInput } from '../components/PasswordInput';
 import { apiFetch, getUserToken, setUserToken, type UserProfile } from '../lib/api';
+import {
+  generateDeviceFingerprint,
+  getStoredDeviceToken,
+  storeDeviceToken,
+} from '../lib/deviceFingerprint';
 
 interface AuthPageProps {
   mode: 'login' | 'register';
@@ -60,8 +65,17 @@ export default function AuthPage({ mode }: AuthPageProps) {
     setLoading(true);
 
     try {
+      const [fingerprint, deviceToken] = await Promise.all([
+        generateDeviceFingerprint().catch(() => ''),
+        Promise.resolve(getStoredDeviceToken()),
+      ]);
+
       if (mode === 'register') {
-        const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/register', {
+        const res = await apiFetch<{
+          token: string;
+          user: UserProfile;
+          deviceToken?: string;
+        }>('/api/auth/register', {
           method: 'POST',
           authMode: 'none',
           body: JSON.stringify({
@@ -69,8 +83,13 @@ export default function AuthPage({ mode }: AuthPageProps) {
             username: username.trim().toLowerCase(),
             email: email.trim().toLowerCase(),
             password,
+            fingerprint,
+            deviceToken,
           }),
         });
+        if (res.deviceToken) {
+          storeDeviceToken(res.deviceToken);
+        }
         setUserToken(res.token);
         navigate('/dashboard', { replace: true });
       } else {
@@ -80,6 +99,8 @@ export default function AuthPage({ mode }: AuthPageProps) {
           body: JSON.stringify({
             email: email.trim().toLowerCase(),
             password,
+            fingerprint,
+            deviceToken,
           }),
         });
         setUserToken(res.token);

@@ -108,6 +108,14 @@ async function startServer() {
         if (typeof v === 'string') headers.set(k, v);
         else if (Array.isArray(v)) headers.set(k, v.join(', '));
       }
+      if (
+        !headers.has('cf-connecting-ip') &&
+        !headers.has('x-forwarded-for') &&
+        !headers.has('x-real-ip') &&
+        req.socket.remoteAddress
+      ) {
+        headers.set('x-real-ip', req.socket.remoteAddress);
+      }
 
       const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
       const bodyBuffer =

@@ -26,6 +26,20 @@ import {
   verifyPassword,
   verifyPaystackWebhookSignature,
 } from './crypto.ts';
+import {
+  buildVerificationEmailHtml,
+  deriveAccountStatus,
+  evaluateRegistrationAbuse,
+  extractClientIp,
+  generateDeviceToken,
+  getFreeLinkLimit,
+  hashDeviceFingerprint,
+  hashDeviceToken,
+  hashIp,
+  normalizeBasePattern,
+  normalizeLinkUrlForComparison,
+  recordAbuseDelta,
+} from './antiAbuse.ts';
 import { ensureSchema, type D1DatabaseLike } from './db.ts';
 
 export interface EnvBindings {
@@ -66,6 +80,15 @@ interface UserRow {
   is_blocked: number;
   payout_requested_at: string | null;
   created_at: string;
+  email_verified?: number;
+  abuse_score?: number;
+  account_status?: string;
+  abuse_reasons?: string;
+  fingerprint_hash?: string;
+  ip_hash?: string;
+  device_token_hash?: string;
+  last_login_at?: string | null;
+  last_login_device_hash?: string;
 }
 
 interface LinkRow {
@@ -125,6 +148,14 @@ function jsonResponse(data: unknown, status = 200): Response {
 
 function sanitizeUser(row: UserRow) {
   const activePro = isProActive(row.is_pro, row.pro_expires_at);
+  const abuseScore = Number(row.abuse_score ?? 0);
+  const derivedStatus = deriveAccountStatus(abuseScore);
+  const accountStatus =
+    row.account_status === 'restricted' || abuseScore >= 60
+      ? 'restricted'
+      : row.account_status === 'suspect' || abuseScore >= 30
+        ? 'suspect'
+        : derivedStatus;
   return {
     id: row.id,
     username: row.username,
@@ -148,7 +179,88 @@ function sanitizeUser(row: UserRow) {
     is_blocked: Boolean(row.is_blocked),
     payout_requested_at: row.payout_requested_at,
     created_at: row.created_at,
+    email_verified: Number(row.email_verified ?? 1) === 1,
+    abuse_score: abuseScore,
+    account_status: accountStatus,
+    free_link_limit: activePro ? null : getFreeLinkLimit(accountStatus, abuseScore),
   };
+}
+
+async function issueAndSendVerificationCode(
+  db: D1DatabaseLike,
+  env: EnvBindings,
+  user: { id: string; email: string; name: string },
+  options?: { bypassCooldown?: boolean }
+): Promise<{ sent: boolean; emailConfigured: boolean; rateLimited?: boolean }> {
+  const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  if (!options?.bypassCooldown) {
+    const rateRow = await db
+      .prepare(
+        'SELECT COUNT(*) as cnt, MAX(created_at) as last_created FROM email_verifications WHERE user_id = ? AND created_at > ?'
+      )
+      .bind(user.id, oneHourAgo)
+      .first<{ cnt: number; last_created: string | null }>();
+    if ((rateRow?.cnt ?? 0) >= 5) {
+      return { sent: false, emailConfigured: Boolean((env.RESEND_API_KEY || '').trim()), rateLimited: true };
+    }
+    if (rateRow?.last_created && Date.now() - Date.parse(rateRow.last_created) < 60 * 1000) {
+      return { sent: false, emailConfigured: Boolean((env.RESEND_API_KEY || '').trim()), rateLimited: true };
+    }
+  }
+
+  await db
+    .prepare('UPDATE email_verifications SET used = 1 WHERE user_id = ? AND used = 0')
+    .bind(user.id)
+    .run();
+
+  const verId = generateId();
+  const code = generateResetCode();
+  const codeHash = await sha256Hex(`${verId}:${code}`);
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+  await db
+    .prepare(
+      `INSERT INTO email_verifications (id, user_id, email, code_hash, attempts, used, expires_at, created_at)
+       VALUES (?, ?, ?, ?, 0, 0, ?, ?)`
+    )
+    .bind(verId, user.id, user.email, codeHash, expiresAt, nowIso)
+    .run();
+
+  const resendKey = (env.RESEND_API_KEY || '').trim();
+  if (!resendKey) {
+    return { sent: false, emailConfigured: false };
+  }
+
+  const rawFrom = (env.RESEND_FROM_EMAIL || 'nkemjika@tap9ja.com.ng').trim() || 'nkemjika@tap9ja.com.ng';
+  const fromHeader = rawFrom.includes('<') ? rawFrom : `TAP9JA <${rawFrom}>`;
+
+  try {
+    const resendRes = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromHeader,
+        to: [user.email],
+        subject: `Verify your TAP9JA email — Code: ${code}`,
+        html: buildVerificationEmailHtml({ name: user.name, code }),
+        text: `Hi ${user.name},\n\nYour TAP9JA email verification code is: ${code}\n\nEnter this code in your dashboard to verify your email and unlock adding links.\n\nThis code expires in 30 minutes and can only be used once.`,
+      }),
+    });
+
+    if (!resendRes.ok) {
+      const errText = await resendRes.text().catch(() => '');
+      console.error('Resend verification email error:', resendRes.status, errText);
+      return { sent: false, emailConfigured: true };
+    }
+    return { sent: true, emailConfigured: true };
+  } catch (err) {
+    console.error('Resend verification email fetch failed:', err);
+    return { sent: false, emailConfigured: true };
+  }
 }
 
 async function syncUserProStatus(db: D1DatabaseLike, user: UserRow): Promise<UserRow> {
@@ -1049,6 +1161,8 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       email?: string;
       password?: string;
       name?: string;
+      fingerprint?: string;
+      deviceToken?: string;
     }>(req);
     if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
 
@@ -1099,22 +1213,220 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     const passwordHash = await hashPassword(password);
     const now = new Date().toISOString();
 
+    // Anti-abuse signals (all hashed server-side; raw IP/token never stored)
+    const fingerprintHash = await hashDeviceFingerprint(body.fingerprint);
+    const ipHash = await hashIp(extractClientIp(req));
+    const incomingDeviceTokenHash = await hashDeviceToken(body.deviceToken);
+    const newDeviceToken = incomingDeviceTokenHash ? '' : generateDeviceToken();
+    const storedDeviceTokenHash = incomingDeviceTokenHash || (await hashDeviceToken(newDeviceToken));
+    const loginDeviceHash = fingerprintHash || storedDeviceTokenHash;
+
+    const abuse = await evaluateRegistrationAbuse(env.DB, {
+      username,
+      email,
+      fingerprintHash,
+      ipHash,
+      incomingDeviceTokenHash,
+    });
+
     await env.DB.prepare(
-      `INSERT INTO users (id, username, email, password_hash, name, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO users (
+        id, username, email, password_hash, name, created_at,
+        email_verified, abuse_score, account_status, abuse_reasons,
+        fingerprint_hash, ip_hash, device_token_hash, last_login_at, last_login_device_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-      .bind(id, username, email, passwordHash, name, now)
+      .bind(
+        id,
+        username,
+        email,
+        passwordHash,
+        name,
+        now,
+        abuse.score,
+        abuse.status,
+        JSON.stringify(abuse.reasons),
+        fingerprintHash,
+        ipHash,
+        storedDeviceTokenHash,
+        now,
+        loginDeviceHash
+      )
       .run();
+
+    if (storedDeviceTokenHash) {
+      const existingDt = await env.DB.prepare('SELECT token_hash FROM device_tokens WHERE token_hash = ? LIMIT 1')
+        .bind(storedDeviceTokenHash)
+        .first<{ token_hash: string }>();
+      if (existingDt) {
+        await env.DB.prepare('UPDATE device_tokens SET last_user_id = ?, last_seen_at = ? WHERE token_hash = ?')
+          .bind(id, now, storedDeviceTokenHash)
+          .run();
+      } else {
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO device_tokens (token_hash, first_user_id, last_user_id, created_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+          .bind(storedDeviceTokenHash, id, id, now, now)
+          .run();
+      }
+    }
+
+    if (abuse.score > 0 && abuse.reasons.length > 0) {
+      for (const reason of abuse.reasons) {
+        await env.DB.prepare(
+          `INSERT INTO abuse_events (id, user_id, event_type, score_delta, score_after, reason, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+          .bind(generateId(), id, 'register_check', abuse.score, abuse.score, reason, now)
+          .run();
+      }
+    }
+
+    const verResult = await issueAndSendVerificationCode(env.DB, env, { id, email, name }, { bypassCooldown: true });
 
     const created = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(id).first<UserRow>();
     const token = await signJwt({ sub: id, role: 'user', email, username }, secret);
 
-    return jsonResponse({ token, user: created ? sanitizeUser(created) : null }, 201);
+    return jsonResponse(
+      {
+        token,
+        user: created ? sanitizeUser(created) : null,
+        ...(newDeviceToken ? { deviceToken: newDeviceToken } : {}),
+        emailVerificationSent: verResult.sent,
+        emailConfigured: verResult.emailConfigured,
+      },
+      201
+    );
+  }
+
+  // Send or resend email verification code (authenticated user)
+  if (method === 'POST' && path === '/api/auth/send-verification') {
+    const user = await getAuthUser(req, env);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    if (Number(user.email_verified ?? 1) === 1) {
+      return jsonResponse({ ok: true, alreadyVerified: true, message: 'Your email is already verified.' });
+    }
+
+    const verResult = await issueAndSendVerificationCode(env.DB, env, user);
+    if (verResult.rateLimited) {
+      return jsonResponse({
+        ok: true,
+        sent: false,
+        rateLimited: true,
+        message: 'Please wait a minute before requesting another verification code.',
+      });
+    }
+    if (!verResult.emailConfigured) {
+      return jsonResponse(
+        {
+          ok: false,
+          sent: false,
+          emailConfigured: false,
+          error: 'Email verification delivery is temporarily unavailable. Please try again shortly.',
+        },
+        503
+      );
+    }
+    if (!verResult.sent) {
+      return jsonResponse(
+        {
+          ok: false,
+          sent: false,
+          emailConfigured: true,
+          error: 'Could not send verification email right now. Please try again in a moment.',
+        },
+        502
+      );
+    }
+
+    return jsonResponse({
+      ok: true,
+      sent: true,
+      emailConfigured: true,
+      message: 'A 6-digit verification code has been sent to your email.',
+    });
+  }
+
+  // Verify email address with 6-digit one-time code (authenticated user)
+  if (method === 'POST' && path === '/api/auth/verify-email') {
+    const user = await getAuthUser(req, env);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    if (Number(user.email_verified ?? 1) === 1) {
+      return jsonResponse({ ok: true, alreadyVerified: true, user: sanitizeUser(user) });
+    }
+
+    const body = await parseJsonBody<{ code?: string }>(req);
+    const code = (body?.code || '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      return jsonResponse({ error: 'Please enter the 6-digit verification code sent to your email.' }, 400);
+    }
+
+    const verRow = await env.DB.prepare(
+      'SELECT * FROM email_verifications WHERE user_id = ? AND used = 0 ORDER BY created_at DESC LIMIT 1'
+    )
+      .bind(user.id)
+      .first<{
+        id: string;
+        user_id: string;
+        code_hash: string;
+        attempts: number;
+        used: number;
+        expires_at: string;
+      }>();
+
+    if (!verRow) {
+      return jsonResponse({ error: 'No active verification code found. Please request a new code.' }, 400);
+    }
+
+    const expiryMs = Date.parse(verRow.expires_at);
+    if (!Number.isFinite(expiryMs) || expiryMs <= Date.now()) {
+      await env.DB.prepare('UPDATE email_verifications SET used = 1 WHERE id = ?').bind(verRow.id).run();
+      return jsonResponse({ error: 'Verification code has expired. Please request a new code.' }, 400);
+    }
+
+    if (verRow.attempts >= 5) {
+      await env.DB.prepare('UPDATE email_verifications SET used = 1 WHERE id = ?').bind(verRow.id).run();
+      return jsonResponse({ error: 'Too many incorrect attempts. Please request a new verification code.' }, 429);
+    }
+
+    const expectedHash = await sha256Hex(`${verRow.id}:${code}`);
+    if (!safeEqual(expectedHash, verRow.code_hash)) {
+      const nextAttempts = verRow.attempts + 1;
+      await env.DB.prepare('UPDATE email_verifications SET attempts = ?, used = ? WHERE id = ?')
+        .bind(nextAttempts, nextAttempts >= 5 ? 1 : 0, verRow.id)
+        .run();
+      return jsonResponse({ error: 'Invalid verification code.' }, 400);
+    }
+
+    const consumeRes = await env.DB.prepare('UPDATE email_verifications SET used = 1 WHERE id = ? AND used = 0')
+      .bind(verRow.id)
+      .run();
+    if ((consumeRes.meta?.changes ?? 0) === 0) {
+      return jsonResponse({ error: 'This verification code has already been used.' }, 400);
+    }
+
+    await env.DB.prepare('UPDATE email_verifications SET used = 1 WHERE user_id = ?').bind(user.id).run();
+    await env.DB.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').bind(user.id).run();
+
+    const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<UserRow>();
+    return jsonResponse({
+      ok: true,
+      message: 'Email verified! You can now add links to your page.',
+      user: updated ? sanitizeUser(updated) : sanitizeUser({ ...user, email_verified: 1 }),
+    });
   }
 
   // Login
   if (method === 'POST' && path === '/api/auth/login') {
-    const body = await parseJsonBody<{ email?: string; password?: string }>(req);
+    const body = await parseJsonBody<{
+      email?: string;
+      password?: string;
+      fingerprint?: string;
+      deviceToken?: string;
+    }>(req);
     if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
 
     const email = (body.email || '').trim().toLowerCase();
@@ -1138,7 +1450,63 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       return jsonResponse({ error: 'Server authentication is temporarily unavailable.' }, 500);
     }
 
-    const synced = await syncUserProStatus(env.DB, user);
+    // Post-register behaviour: detect another account logging in from same device within 1 hour.
+    // Always penalize the NEWER account (never locks older established accounts).
+    const nowIso = new Date().toISOString();
+    const fpHash = await hashDeviceFingerprint(body.fingerprint);
+    const dtHash = await hashDeviceToken(body.deviceToken);
+    const loginDeviceHash = fpHash || dtHash;
+
+    let workingUser = user;
+    if (loginDeviceHash) {
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+      const olderSameDevice = await env.DB.prepare(
+        `SELECT id FROM users
+         WHERE id != ?
+           AND last_login_device_hash = ?
+           AND last_login_at >= ?
+           AND created_at < ?
+         LIMIT 1`
+      )
+        .bind(user.id, loginDeviceHash, oneHourAgo, user.created_at)
+        .first<{ id: string }>();
+
+      if (olderSameDevice) {
+        const existingEvent = await env.DB.prepare(
+          'SELECT id FROM abuse_events WHERE user_id = ? AND reason = ? LIMIT 1'
+        )
+          .bind(user.id, 'same_device_login_1h')
+          .first<{ id: string }>();
+
+        if (!existingEvent) {
+          const updatedAbuse = await recordAbuseDelta(env.DB, {
+            userId: user.id,
+            currentScore: Number(user.abuse_score ?? 0),
+            currentReasonsJson: user.abuse_reasons || '[]',
+            eventType: 'login_check',
+            scoreDelta: 60,
+            reason: 'same_device_login_1h',
+            forceRestricted: true,
+          });
+          workingUser = {
+            ...workingUser,
+            abuse_score: updatedAbuse.abuseScore,
+            account_status: updatedAbuse.accountStatus,
+            abuse_reasons: JSON.stringify(updatedAbuse.abuseReasons),
+          };
+        }
+      }
+
+      await env.DB.prepare('UPDATE users SET last_login_at = ?, last_login_device_hash = ? WHERE id = ?')
+        .bind(nowIso, loginDeviceHash, user.id)
+        .run();
+      workingUser = { ...workingUser, last_login_at: nowIso, last_login_device_hash: loginDeviceHash };
+    } else {
+      await env.DB.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').bind(nowIso, user.id).run();
+      workingUser = { ...workingUser, last_login_at: nowIso };
+    }
+
+    const synced = await syncUserProStatus(env.DB, workingUser);
     const token = await signJwt({ sub: synced.id, role: 'user', email: synced.email, username: synced.username }, secret);
     return jsonResponse({ token, user: sanitizeUser(synced) });
   }
@@ -1731,7 +2099,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     }
   }
 
-  // Create link (enforces 5-link cap for Free users on backend!)
+  // Create link (enforces email verification, abuse score limits, post-register checks & per-account Pro on backend!)
   if (method === 'POST' && path === '/api/links') {
     const user = await getAuthUser(req, env);
     if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
@@ -1750,14 +2118,198 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       .bind(user.id)
       .first<{ total: number }>();
 
-    if (!activePro && (countRow?.total ?? 0) >= 5) {
-      return jsonResponse(
-        {
-          error: 'Free plan limited to 5 links — Upgrade to Pro ₦1,000/month for unlimited links.',
-          code: 'FREE_LIMIT_REACHED',
-        },
-        403
-      );
+    if (!activePro) {
+      // Rule 3: Email must be verified before adding any link on a free account
+      if (Number(user.email_verified ?? 1) === 0) {
+        return jsonResponse(
+          {
+            error: 'Please verify your email address before adding links.',
+            code: 'EMAIL_NOT_VERIFIED',
+          },
+          403
+        );
+      }
+
+      let currentScore = Number(user.abuse_score ?? 0);
+      let currentReasonsJson = user.abuse_reasons || '[]';
+      let currentStatus = user.account_status || deriveAccountStatus(currentScore);
+
+      // Already restricted? Block immediately before running duplicate scans
+      if (getFreeLinkLimit(currentStatus, currentScore) === 0) {
+        return jsonResponse(
+          {
+            error:
+              'This free account is restricted from adding links due to multi-account protection. Upgrade this account to Pro ₦1,000/month to unlock unlimited links.',
+            code: 'ACCOUNT_RESTRICTED',
+          },
+          403
+        );
+      }
+
+      // Rule 8: Post-register behaviour checks
+      const createdAtMs = Date.parse(user.created_at);
+      if (Number.isFinite(createdAtMs) && Date.now() - createdAtMs < 2 * 60 * 1000) {
+        const fastEvent = await env.DB.prepare(
+          'SELECT id FROM abuse_events WHERE user_id = ? AND reason = ? LIMIT 1'
+        )
+          .bind(user.id, 'fast_link_after_register')
+          .first<{ id: string }>();
+        if (!fastEvent) {
+          const updated = await recordAbuseDelta(env.DB, {
+            userId: user.id,
+            currentScore,
+            currentReasonsJson,
+            eventType: 'post_register_link',
+            scoreDelta: 20,
+            reason: 'fast_link_after_register',
+          });
+          currentScore = updated.abuseScore;
+          currentReasonsJson = JSON.stringify(updated.abuseReasons);
+          currentStatus = updated.accountStatus;
+        }
+      }
+
+      const comparedUrl = normalizeLinkUrlForComparison(normalizedUrl);
+      const titleLower = title.toLowerCase();
+      const genericTitles = new Set([
+        'instagram',
+        'whatsapp',
+        'youtube',
+        'facebook',
+        'tiktok',
+        'twitter',
+        'spotify',
+        'audiomack',
+        'boomplay',
+        'website',
+        'my website',
+        'follow me',
+        'contact me',
+        'book now',
+        'shop now',
+        'stream now',
+        'subscribe',
+        'join group',
+        'whatsapp group',
+        'my store',
+        'my shop',
+      ]);
+
+      const otherLinksRes = await env.DB.prepare(
+        `SELECT l.title, l.url, u.fingerprint_hash, u.ip_hash, u.device_token_hash, u.username
+         FROM links l
+         JOIN users u ON u.id = l.user_id
+         WHERE l.user_id != ?
+         LIMIT 500`
+      )
+        .bind(user.id)
+        .all<{
+          title: string;
+          url: string;
+          fingerprint_hash: string;
+          ip_hash: string;
+          device_token_hash: string;
+          username: string;
+        }>();
+
+      const myBase = normalizeBasePattern(user.username);
+      let foundDuplicateUrl = false;
+      let foundDuplicateTitleLinked = false;
+      let foundDuplicateTitleGlobal = false;
+
+      for (const other of otherLinksRes.results) {
+        if (comparedUrl && normalizeLinkUrlForComparison(other.url) === comparedUrl) {
+          foundDuplicateUrl = true;
+        }
+        const otherTitleLower = (other.title || '').trim().toLowerCase();
+        if (otherTitleLower && otherTitleLower === titleLower) {
+          const otherBase = normalizeBasePattern(other.username);
+          const isLinked =
+            Boolean(user.fingerprint_hash && other.fingerprint_hash === user.fingerprint_hash) ||
+            Boolean(user.ip_hash && other.ip_hash === user.ip_hash) ||
+            Boolean(user.device_token_hash && other.device_token_hash === user.device_token_hash) ||
+            (myBase.length >= 3 && otherBase.length >= 3 && myBase === otherBase);
+
+          if (titleLower.length >= 4 && isLinked) {
+            foundDuplicateTitleLinked = true;
+          } else if (titleLower.length >= 8 && !genericTitles.has(titleLower)) {
+            foundDuplicateTitleGlobal = true;
+          }
+        }
+      }
+
+      if (foundDuplicateUrl) {
+        const updated = await recordAbuseDelta(env.DB, {
+          userId: user.id,
+          currentScore,
+          currentReasonsJson,
+          eventType: 'post_register_link',
+          scoreDelta: 60,
+          reason: 'duplicate_link_url',
+          forceRestricted: true,
+        });
+        currentScore = updated.abuseScore;
+        currentReasonsJson = JSON.stringify(updated.abuseReasons);
+        currentStatus = updated.accountStatus;
+      }
+
+      if (foundDuplicateTitleLinked) {
+        const updated = await recordAbuseDelta(env.DB, {
+          userId: user.id,
+          currentScore,
+          currentReasonsJson,
+          eventType: 'post_register_link',
+          scoreDelta: 60,
+          reason: 'duplicate_link_title_linked',
+          forceRestricted: true,
+        });
+        currentScore = updated.abuseScore;
+        currentReasonsJson = JSON.stringify(updated.abuseReasons);
+        currentStatus = updated.accountStatus;
+      } else if (foundDuplicateTitleGlobal) {
+        const existingTitleEvt = await env.DB.prepare(
+          'SELECT id FROM abuse_events WHERE user_id = ? AND reason = ? LIMIT 1'
+        )
+          .bind(user.id, 'duplicate_link_title')
+          .first<{ id: string }>();
+        if (!existingTitleEvt) {
+          const updated = await recordAbuseDelta(env.DB, {
+            userId: user.id,
+            currentScore,
+            currentReasonsJson,
+            eventType: 'post_register_link',
+            scoreDelta: 30,
+            reason: 'duplicate_link_title',
+          });
+          currentScore = updated.abuseScore;
+          currentReasonsJson = JSON.stringify(updated.abuseReasons);
+          currentStatus = updated.accountStatus;
+        }
+      }
+
+      const freeLinkLimit = getFreeLinkLimit(currentStatus, currentScore);
+      if (freeLinkLimit === 0) {
+        return jsonResponse(
+          {
+            error:
+              'This free account is restricted from adding links due to multi-account protection. Upgrade this account to Pro ₦1,000/month to unlock unlimited links.',
+            code: 'ACCOUNT_RESTRICTED',
+          },
+          403
+        );
+      }
+      if ((countRow?.total ?? 0) >= freeLinkLimit) {
+        return jsonResponse(
+          {
+            error:
+              freeLinkLimit === 2
+                ? 'Free plan limited to 2 links on this account — Upgrade to Pro ₦1,000/month for unlimited links.'
+                : 'Free plan limited to 5 links — Upgrade to Pro ₦1,000/month for unlimited links.',
+            code: 'FREE_LIMIT_REACHED',
+          },
+          403
+        );
+      }
     }
 
     const maxPosRow = await env.DB.prepare('SELECT COALESCE(MAX(position), -1) as maxPos FROM links WHERE user_id = ?')
@@ -2896,6 +3448,8 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       await env.DB.prepare('DELETE FROM products WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM page_views WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM link_clicks WHERE user_id = ?').bind(userId).run();
+      await env.DB.prepare('DELETE FROM email_verifications WHERE user_id = ?').bind(userId).run();
+      await env.DB.prepare('DELETE FROM abuse_events WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId).run();
       return jsonResponse({ deleted: true });
     }

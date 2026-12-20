@@ -12,10 +12,12 @@ import {
   Loader2,
   Lock,
   LogOut,
+  MailCheck,
   Pencil,
   PlayCircle,
   Plus,
   QrCode,
+  ShieldAlert,
   ShoppingBag,
   Sparkles,
   Trash2,
@@ -158,6 +160,11 @@ export default function DashboardPage() {
   const [adConfig, setAdConfig] = useState<{ adsEnabled: boolean; adCode: string } | null>(null);
   const [dashAdOpen, setDashAdOpen] = useState(false);
 
+  // Email verification state (for new free accounts)
+  const [verifyCode, setVerifyCode] = useState('');
+  const [verifyingEmail, setVerifyingEmail] = useState(false);
+  const [resendingCode, setResendingCode] = useState(false);
+
   const showToast = (type: 'success' | 'error', text: string) => {
     setToast({ type, text });
     setTimeout(() => setToast(null), 4500);
@@ -295,13 +302,75 @@ export default function DashboardPage() {
     }
   };
 
-  // Links Handlers
-  const freeLinkLimitReached = Boolean(user && !user.is_pro && links.length >= 5);
+  // Links Handlers & Anti-Abuse Limits (backend always enforces independently)
+  const needsEmailVerify = Boolean(user && !user.is_pro && user.email_verified === false);
+  const freeLinkLimit = user?.is_pro ? Infinity : (user?.free_link_limit ?? 5);
+  const isRestricted = Boolean(user && !user.is_pro && (user.account_status === 'restricted' || freeLinkLimit === 0));
+  const freeLinkLimitReached = Boolean(user && !user.is_pro && !isRestricted && links.length >= freeLinkLimit);
+  const addLinkBlocked = needsEmailVerify || isRestricted || freeLinkLimitReached;
+
+  const handleVerifyEmail = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = verifyCode.trim();
+    if (!/^\d{6}$/.test(cleaned)) {
+      showToast('error', 'Please enter the 6-digit verification code from your email.');
+      return;
+    }
+    setVerifyingEmail(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; message?: string; user: UserProfile }>(
+        '/api/auth/verify-email',
+        {
+          method: 'POST',
+          body: JSON.stringify({ code: cleaned }),
+        }
+      );
+      if (res.user) {
+        setUser(res.user);
+      }
+      setVerifyCode('');
+      showToast('success', res.message || 'Email verified! You can now add links.');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Invalid verification code.');
+    } finally {
+      setVerifyingEmail(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setResendingCode(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; message?: string }>('/api/auth/send-verification', {
+        method: 'POST',
+      });
+      showToast('success', res.message || 'Verification code sent to your email.');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Could not send verification code right now.');
+    } finally {
+      setResendingCode(false);
+    }
+  };
 
   const handleAddLink = async (e: FormEvent) => {
     e.preventDefault();
+    if (needsEmailVerify) {
+      showToast('error', 'Please verify your email address before adding links.');
+      return;
+    }
+    if (isRestricted) {
+      showToast(
+        'error',
+        'This free account is restricted from adding links. Upgrade this account to Pro ₦1,000/month to unlock unlimited links.'
+      );
+      return;
+    }
     if (freeLinkLimitReached) {
-      showToast('error', 'Free plan limited to 5 links — Upgrade to Pro ₦1,000/month for unlimited.');
+      showToast(
+        'error',
+        freeLinkLimit === 2
+          ? 'Free plan limited to 2 links on this account — Upgrade to Pro ₦1,000/month for unlimited.'
+          : 'Free plan limited to 5 links — Upgrade to Pro ₦1,000/month for unlimited.'
+      );
       return;
     }
     setAddingLink(true);
@@ -315,6 +384,10 @@ export default function DashboardPage() {
       setNewUrl('');
       showToast('success', 'Link added to your TAP9JA page.');
     } catch (err) {
+      const code = (err as Error & { code?: string }).code;
+      if (code === 'ACCOUNT_RESTRICTED' || code === 'EMAIL_NOT_VERIFIED' || code === 'FREE_LIMIT_REACHED') {
+        loadAccount();
+      }
       showToast('error', err instanceof Error ? err.message : 'Could not add link.');
     } finally {
       setAddingLink(false);
@@ -718,7 +791,11 @@ export default function DashboardPage() {
             <div>
               Plan:{' '}
               <span className="font-semibold text-slate-900">
-                {user.is_pro ? `Pro (${proDaysLeft}d left)` : 'Free (5 links max)'}
+                {user.is_pro
+                  ? `Pro (${proDaysLeft}d left)`
+                  : isRestricted
+                    ? 'Free (restricted)'
+                    : `Free (${freeLinkLimit} links max)`}
               </span>
             </div>
             {user.is_pro && (
@@ -863,15 +940,86 @@ export default function DashboardPage() {
                   </p>
                 </div>
                 <span className="text-xs font-mono-nums font-semibold text-slate-600">
-                  {links.length} / {user.is_pro ? 'Unlimited' : '5'} links used
+                  {links.length} / {user.is_pro ? 'Unlimited' : String(freeLinkLimit)} links used
                 </span>
               </div>
 
-              {freeLinkLimitReached && (
+              {needsEmailVerify && (
+                <div className="rounded-3xl bg-amber-50 border border-amber-300 p-5 space-y-4">
+                  <div className="flex items-start gap-3">
+                    <MailCheck className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-display font-bold text-sm sm:text-base text-slate-950">
+                        Verify your email to unlock adding links
+                      </p>
+                      <p className="text-xs text-slate-700">
+                        Enter the 6-digit code sent to <strong>{user.email}</strong>. This helps keep TAP9JA free and
+                        fair for real creators.
+                      </p>
+                    </div>
+                  </div>
+                  <form onSubmit={handleVerifyEmail} className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={verifyCode}
+                      onChange={(e) => setVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="6-digit code"
+                      className="h-11 px-4 rounded-2xl border border-amber-300 bg-white text-sm font-mono-nums tracking-widest sm:w-44 focus:outline-none focus:ring-2 focus:ring-amber-500/40"
+                    />
+                    <button
+                      type="submit"
+                      disabled={verifyingEmail || verifyCode.length !== 6}
+                      className="h-11 px-5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      {verifyingEmail ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                      <span>Verify Email</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResendVerification}
+                      disabled={resendingCode}
+                      className="h-11 px-4 rounded-2xl border border-amber-300 bg-white hover:bg-amber-100/60 text-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      {resendingCode ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                      <span>Resend code</span>
+                    </button>
+                  </form>
+                </div>
+              )}
+
+              {isRestricted && (
+                <div className="rounded-3xl bg-gradient-to-r from-red-950 to-purple-950 text-white p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <ShieldAlert className="h-5 w-5 text-red-300 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-display font-bold text-base">
+                        Free links restricted on this account — Upgrade to Pro ₦1,000/month
+                      </p>
+                      <p className="text-xs text-slate-300 mt-1">
+                        Our multi-account protection limits extra free accounts on the same device or network. Pro is
+                        strictly per account — upgrading this account unlocks unlimited links here immediately.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('pro')}
+                    className="h-11 px-5 rounded-2xl bg-gradient-to-r from-emerald-500 to-purple-600 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Upgrade this account
+                  </button>
+                </div>
+              )}
+
+              {!isRestricted && freeLinkLimitReached && (
                 <div className="rounded-3xl bg-gradient-to-r from-emerald-950 to-purple-950 text-white p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div>
                     <p className="font-display font-bold text-base">
-                      Free plan limited to 5 links — Upgrade to Pro ₦1,000/month for unlimited
+                      {freeLinkLimit === 2
+                        ? 'Free plan limited to 2 links on this account — Upgrade to Pro ₦1,000/month for unlimited'
+                        : 'Free plan limited to 5 links — Upgrade to Pro ₦1,000/month for unlimited'}
                     </p>
                     <p className="text-xs text-slate-300 mt-1">
                       Pro also unlocks all 5 themes, blue verified tick, dual music embeds, and removes the watermark.
@@ -905,7 +1053,7 @@ export default function DashboardPage() {
                   <input
                     type="text"
                     required
-                    disabled={freeLinkLimitReached}
+                    disabled={addLinkBlocked}
                     value={newTitle}
                     onChange={(e) => setNewTitle(e.target.value)}
                     placeholder="Button title (e.g. Follow on Instagram)"
@@ -914,7 +1062,7 @@ export default function DashboardPage() {
                   <input
                     type="text"
                     required
-                    disabled={freeLinkLimitReached}
+                    disabled={addLinkBlocked}
                     value={newUrl}
                     onChange={(e) => setNewUrl(e.target.value)}
                     placeholder="https://instagram.com/yourhandle"
@@ -922,7 +1070,7 @@ export default function DashboardPage() {
                   />
                   <button
                     type="submit"
-                    disabled={addingLink || freeLinkLimitReached}
+                    disabled={addingLink || addLinkBlocked}
                     className="sm:col-span-2 h-11 px-4 rounded-2xl bg-gradient-to-r from-emerald-600 to-purple-700 text-white text-sm font-semibold hover:opacity-95 transition-opacity inline-flex items-center justify-center gap-1.5 disabled:opacity-45 whitespace-nowrap"
                   >
                     {addingLink ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}

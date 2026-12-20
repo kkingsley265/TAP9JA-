@@ -32,6 +32,10 @@ export interface UserProfile {
   is_blocked: boolean;
   payout_requested_at: string | null;
   created_at: string;
+  email_verified?: boolean;
+  abuse_score?: number;
+  account_status?: 'normal' | 'suspect' | 'restricted';
+  free_link_limit?: number | null;
 }
 
 export interface CreatorLink {
