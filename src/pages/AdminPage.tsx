@@ -16,7 +16,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { AdminPromoManager } from '../components/AdminPromoManager';
 import { BrandMark } from '../components/BrandMark';
@@ -28,6 +28,7 @@ import {
   type AdminPromoOverview,
   type UserProfile,
 } from '../lib/api';
+import { usePageResumeRefresh } from '../lib/usePageResumeRefresh';
 import { formatNairaFromKobo, PRODUCT_TYPES, THEMES, type ProductType, type ThemeId } from '../shared/platforms';
 
 type AdminTab = 'stats' | 'users' | 'products' | 'tips' | 'payouts' | 'pro' | 'ads' | 'promo';
@@ -141,9 +142,12 @@ export default function AdminPage() {
   // Admin Product Promo & Analytics state
   const [promoData, setPromoData] = useState<AdminPromoOverview | null>(null);
 
-  const loadOverview = useCallback(async () => {
+  const lastLoadedAtRef = useRef<number>(0);
+
+  const loadOverview = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent);
     if (!getAdminToken()) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const [res, adRes, promoRes] = await Promise.all([
         apiFetch<AdminOverview>('/api/admin/overview', { authMode: 'admin' }),
@@ -152,22 +156,33 @@ export default function AdminPage() {
         }),
         apiFetch<AdminPromoOverview>('/api/admin/promo-products', { authMode: 'admin' }),
       ]);
+      lastLoadedAtRef.current = Date.now();
       setData(res);
       setAdsEnabled(adRes.adsEnabled);
       setAdCode(adRes.adCode);
       setAdUpdatedAt(adRes.updatedAt);
       setPromoData(promoRes);
-    } catch {
-      setAdminToken(null);
-      setToken(null);
+    } catch (err) {
+      const status = (err as Error & { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        setAdminToken(null);
+        setToken(null);
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (token) loadOverview();
   }, [token, loadOverview]);
+
+  const handleResumeRefresh = useCallback(async () => {
+    if (!token) return;
+    await loadOverview({ silent: true });
+  }, [token, loadOverview]);
+
+  usePageResumeRefresh(handleResumeRefresh, { enabled: Boolean(token), minIntervalMs: 2500 });
 
   useEffect(() => {
     const meta = document.createElement('meta');
@@ -423,7 +438,12 @@ export default function AdminPage() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  setTab(item.id);
+                  if (token && Date.now() - lastLoadedAtRef.current > 5000) {
+                    loadOverview({ silent: true });
+                  }
+                }}
                 className={`h-10 px-4 rounded-2xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors ${
                   active
                     ? 'bg-gradient-to-r from-emerald-600 to-purple-700 text-white'
@@ -1059,7 +1079,20 @@ export default function AdminPage() {
               />
             )}
           </>
-        ) : null}
+        ) : (
+          <div className="rounded-3xl bg-white border border-slate-200 p-8 text-center space-y-4">
+            <p className="text-sm font-medium text-slate-700">
+              Network connection interrupted. Your admin session is safe — please retry.
+            </p>
+            <button
+              type="button"
+              onClick={() => loadOverview({ silent: false })}
+              className="h-10 px-5 rounded-2xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+            >
+              Retry
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

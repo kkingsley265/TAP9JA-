@@ -25,7 +25,7 @@ import {
   Wallet,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ClicksBarChart, ViewsLineChart } from '../components/AnalyticsCharts';
 import { Avatar } from '../components/Avatar';
@@ -45,6 +45,7 @@ import {
   type PublicConfig,
   type UserProfile,
 } from '../lib/api';
+import { usePageResumeRefresh } from '../lib/usePageResumeRefresh';
 import {
   detectPlatform,
   formatNairaFromKobo,
@@ -109,6 +110,7 @@ export default function DashboardPage() {
   const [planNotice, setPlanNotice] = useState<PlanNotice | null>(null);
   const [config, setConfig] = useState<PublicConfig | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
@@ -170,20 +172,90 @@ export default function DashboardPage() {
     setTimeout(() => setToast(null), 4500);
   };
 
-  const syncFormFromUser = (u: UserProfile) => {
-    setPName(u.name || '');
-    setPBio(u.bio || '');
-    setPAvatar(u.avatar_url || '');
-    setPYoutube(u.youtube_url || '');
-    setPSpotify(u.spotify_url || '');
-    setPWhatsapp(u.whatsapp_number || '');
-    setPTheme((u.theme as ThemeId) || 'free_theme_1');
-    setPBankCode(u.bank_code || '');
-    setPAccountNumber(u.account_number || '');
-    setPAccountName(u.account_name || '');
+  const lastSyncedProfileRef = useRef<{
+    name: string;
+    bio: string;
+    avatar_url: string;
+    youtube_url: string;
+    spotify_url: string;
+    whatsapp_number: string;
+    theme: ThemeId;
+    bank_code: string;
+    account_number: string;
+    account_name: string;
+  } | null>(null);
+
+  const profileFormValuesRef = useRef({
+    name: '',
+    bio: '',
+    avatar_url: '',
+    youtube_url: '',
+    spotify_url: '',
+    whatsapp_number: '',
+    theme: 'free_theme_1' as ThemeId,
+    bank_code: '',
+    account_number: '',
+    account_name: '',
+  });
+  profileFormValuesRef.current = {
+    name: pName,
+    bio: pBio,
+    avatar_url: pAvatar,
+    youtube_url: pYoutube,
+    spotify_url: pSpotify,
+    whatsapp_number: pWhatsapp,
+    theme: pTheme,
+    bank_code: pBankCode,
+    account_number: pAccountNumber,
+    account_name: pAccountName,
   };
 
-  const loadAccount = useCallback(async () => {
+  const syncFormFromUser = (u: UserProfile) => {
+    const nextSnapshot = {
+      name: u.name || '',
+      bio: u.bio || '',
+      avatar_url: u.avatar_url || '',
+      youtube_url: u.youtube_url || '',
+      spotify_url: u.spotify_url || '',
+      whatsapp_number: u.whatsapp_number || '',
+      theme: ((u.theme as ThemeId) || 'free_theme_1'),
+      bank_code: u.bank_code || '',
+      account_number: u.account_number || '',
+      account_name: u.account_name || '',
+    };
+    lastSyncedProfileRef.current = nextSnapshot;
+    setPName(nextSnapshot.name);
+    setPBio(nextSnapshot.bio);
+    setPAvatar(nextSnapshot.avatar_url);
+    setPYoutube(nextSnapshot.youtube_url);
+    setPSpotify(nextSnapshot.spotify_url);
+    setPWhatsapp(nextSnapshot.whatsapp_number);
+    setPTheme(nextSnapshot.theme);
+    setPBankCode(nextSnapshot.bank_code);
+    setPAccountNumber(nextSnapshot.account_number);
+    setPAccountName(nextSnapshot.account_name);
+  };
+
+  const isProfileFormDirty = () => {
+    const baseline = lastSyncedProfileRef.current;
+    if (!baseline) return false;
+    const current = profileFormValuesRef.current;
+    return (
+      current.name !== baseline.name ||
+      current.bio !== baseline.bio ||
+      current.avatar_url !== baseline.avatar_url ||
+      current.youtube_url !== baseline.youtube_url ||
+      current.spotify_url !== baseline.spotify_url ||
+      current.whatsapp_number !== baseline.whatsapp_number ||
+      current.theme !== baseline.theme ||
+      current.bank_code !== baseline.bank_code ||
+      current.account_number !== baseline.account_number ||
+      current.account_name !== baseline.account_name
+    );
+  };
+
+  const loadAccount = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent);
     if (!getUserToken()) {
       navigate('/login', { replace: true });
       return;
@@ -193,28 +265,39 @@ export default function DashboardPage() {
         apiFetch<{ user: UserProfile; links: CreatorLink[]; planNotice?: PlanNotice }>('/api/me'),
         apiFetch<PublicConfig>('/api/config', { authMode: 'none' }),
       ]);
+      setLoadError('');
       setUser(meRes.user);
       setLinks(meRes.links);
       setPlanNotice(meRes.planNotice || null);
       setConfig(cfgRes);
-      syncFormFromUser(meRes.user);
-    } catch {
-      setUserToken(null);
-      navigate('/login', { replace: true });
+      if (!silent || !isProfileFormDirty()) {
+        syncFormFromUser(meRes.user);
+      }
+    } catch (err) {
+      const status = (err as Error & { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        setUserToken(null);
+        navigate('/login', { replace: true });
+      } else if (!silent && !lastSyncedProfileRef.current) {
+        setLoadError('Network connection interrupted. Your session is safe — please retry.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [navigate]);
 
-  const loadProducts = useCallback(async () => {
-    setLoadingProducts(true);
+  const loadProducts = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent);
+    if (!silent) setLoadingProducts(true);
     try {
       const res = await apiFetch<{ products: CreatorProduct[] }>('/api/products');
       setProducts(res.products || []);
     } catch {
       // ignore load failure
     } finally {
-      setLoadingProducts(false);
+      if (!silent) setLoadingProducts(false);
     }
   }, []);
 
@@ -236,6 +319,24 @@ export default function DashboardPage() {
       loadProducts();
     }
   }, [activeTab, user, loadProducts]);
+
+  const refreshOnResume = useCallback(async () => {
+    if (!getUserToken()) return;
+    await loadAccount({ silent: true });
+    if (activeTab === 'analytics') {
+      apiFetch<AnalyticsPayload>('/api/analytics')
+        .then(setAnalytics)
+        .catch(() => {});
+    } else if (activeTab === 'tips') {
+      apiFetch<TipsPayload>('/api/tips')
+        .then(setTipsData)
+        .catch(() => {});
+    } else if (activeTab === 'store') {
+      await loadProducts({ silent: true });
+    }
+  }, [activeTab, loadAccount, loadProducts]);
+
+  usePageResumeRefresh(refreshOnResume, { enabled: Boolean(getUserToken()), minIntervalMs: 2500 });
 
   useEffect(() => {
     if (!user || user.is_pro) {
@@ -711,10 +812,33 @@ export default function DashboardPage() {
     return combined.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   }, [tipsData, earningsFilter]);
 
-  if (loading || !user) {
+  if (loading) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center">
         <Loader2 className="h-7 w-7 animate-spin text-emerald-600" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4">
+        <div className="max-w-sm w-full rounded-3xl bg-white border border-slate-200 p-6 text-center space-y-4">
+          <p className="text-sm font-medium text-slate-700">
+            {loadError || 'Unable to load your dashboard right now.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              setLoadError('');
+              loadAccount({ silent: false });
+            }}
+            className="h-10 px-5 rounded-2xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+          >
+            Retry
+          </button>
+        </div>
       </div>
     );
   }

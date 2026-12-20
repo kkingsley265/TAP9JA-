@@ -11,7 +11,7 @@ import {
   ShoppingBag,
   Zap,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type MouseEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { AdminPromoModal } from '../components/AdminPromoModal';
 import { Avatar } from '../components/Avatar';
@@ -29,6 +29,7 @@ import {
   type PublicPromoConfig,
   type PublicPromoProduct,
 } from '../lib/api';
+import { usePageResumeRefresh } from '../lib/usePageResumeRefresh';
 import {
   formatNairaFromKobo,
   isProActive,
@@ -63,21 +64,33 @@ export default function PublicBioPage() {
     | null
   >(null);
 
-  useEffect(() => {
-    setLoading(true);
-    setError('');
-    setAdConfig(null);
-    setPromoConfig(null);
-    setPendingLink(null);
-    setActivePromoTarget(null);
-    setSelectedProduct(null);
-    setSupportTap9jaOpen(false);
-    apiFetch<PublicBioResponse>(
-      `/api/public/profile/${encodeURIComponent(username)}${isPreview ? '?preview=1' : ''}`,
-      { authMode: 'none', cache: 'no-store' }
-    )
-      .then((res) => {
+  const requestIdRef = useRef(0);
+
+  const fetchProfile = useCallback(
+    async (options?: { silent?: boolean; forcePreview?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      const usePreview = isPreview || Boolean(options?.forcePreview);
+      const reqId = ++requestIdRef.current;
+
+      if (!silent) {
+        setLoading(true);
+        setError('');
+        setAdConfig(null);
+        setPromoConfig(null);
+        setPendingLink(null);
+        setActivePromoTarget(null);
+        setSelectedProduct(null);
+        setSupportTap9jaOpen(false);
+      }
+
+      try {
+        const res = await apiFetch<PublicBioResponse>(
+          `/api/public/profile/${encodeURIComponent(username)}${usePreview ? '?preview=1' : ''}`,
+          { authMode: 'none', cache: 'no-store' }
+        );
+        if (reqId !== requestIdRef.current) return;
         setData(res);
+        setError('');
         document.title = `${res.profile.name} (@${res.profile.username}) — TAP9JA`;
         const activePro =
           Boolean(res.profile.is_pro) &&
@@ -89,21 +102,46 @@ export default function PublicBioPage() {
             authMode: 'none',
             cache: 'no-store',
           })
-            .then(setAdConfig)
+            .then((cfg) => {
+              if (reqId === requestIdRef.current) setAdConfig(cfg);
+            })
             .catch(() => {});
           apiFetch<PublicPromoConfig>('/api/promo/config', {
             authMode: 'none',
             cache: 'no-store',
           })
-            .then(setPromoConfig)
+            .then((cfg) => {
+              if (reqId === requestIdRef.current) setPromoConfig(cfg);
+            })
             .catch(() => {});
+        } else {
+          setAdConfig(null);
+          setPromoConfig(null);
         }
-      })
-      .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Creator page not found.');
-      })
-      .finally(() => setLoading(false));
-  }, [username, isPreview]);
+      } catch (err) {
+        if (reqId !== requestIdRef.current) return;
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Creator page not found.');
+        }
+      } finally {
+        if (!silent && reqId === requestIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [username, isPreview]
+  );
+
+  useEffect(() => {
+    fetchProfile({ silent: false, forcePreview: false });
+  }, [fetchProfile]);
+
+  const refreshProfileOnResume = useCallback(async () => {
+    // Always pass forcePreview=true so resuming a minimized tab NEVER inflates total_views
+    await fetchProfile({ silent: true, forcePreview: true });
+  }, [fetchProfile]);
+
+  usePageResumeRefresh(refreshProfileOnResume, { enabled: Boolean(username), minIntervalMs: 2500 });
 
   const handleLinkClick = (linkId: string) => {
     try {
