@@ -2202,6 +2202,54 @@ export default function DashboardPage() {
                   </div>
                 )}
               </div>
+
+              {/* Paid Payout History Table */}
+              <div className="rounded-3xl bg-white border border-slate-200 overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-display font-bold text-slate-900">
+                      Paid Payout History ({tipsData?.payouts?.length ?? 0})
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Completed bank transfers processed by TAP9JA admin.
+                    </p>
+                  </div>
+                </div>
+                {!tipsData?.payouts || tipsData.payouts.length === 0 ? (
+                  <p className="p-6 text-sm text-slate-500">
+                    No completed payouts yet. Once admin transfers your balance on Friday, it will appear here.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="bg-slate-50 text-xs text-slate-500">
+                        <tr>
+                          <th className="px-6 py-3 font-semibold">Bank</th>
+                          <th className="px-6 py-3 font-semibold">Account Number</th>
+                          <th className="px-6 py-3 font-semibold">Account Name</th>
+                          <th className="px-6 py-3 font-semibold text-right">Amount Paid</th>
+                          <th className="px-6 py-3 font-semibold text-right">Paid Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {tipsData.payouts.map((p) => (
+                          <tr key={p.id} className="hover:bg-slate-50/70">
+                            <td className="px-6 py-3 font-semibold text-slate-900">{p.bank_name || '—'}</td>
+                            <td className="px-6 py-3 font-mono-nums text-slate-700">{p.account_number || '—'}</td>
+                            <td className="px-6 py-3 text-slate-700">{p.account_name || '—'}</td>
+                            <td className="px-6 py-3 text-right font-mono-nums font-bold text-emerald-700">
+                              {formatNairaFromKobo(p.amount_kobo)}
+                            </td>
+                            <td className="px-6 py-3 text-right text-xs font-mono-nums text-slate-500">
+                              {new Date(p.paid_at).toLocaleDateString('en-NG')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

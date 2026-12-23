@@ -215,6 +215,18 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_abuse_events_user ON abuse_events (user_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS error_logs (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'error',
+    message TEXT NOT NULL,
+    path TEXT NOT NULL DEFAULT '',
+    context_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT DEFAULT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_error_logs_status_created ON error_logs (status, created_at)`,
 ];
 
 const initializedDbs = new WeakSet<D1DatabaseLike>();

@@ -38,9 +38,11 @@ import {
   hashIp,
   normalizeBasePattern,
   normalizeLinkUrlForComparison,
+  parseAbuseReasons,
   recordAbuseDelta,
 } from './antiAbuse.ts';
 import { ensureSchema, type D1DatabaseLike } from './db.ts';
+import { allowPublicErrorReport, logSystemError } from './errorTracker.ts';
 
 export interface EnvBindings {
   DB: D1DatabaseLike;
@@ -258,11 +260,25 @@ async function issueAndSendVerificationCode(
     if (!resendRes.ok) {
       const errText = await resendRes.text().catch(() => '');
       console.error('Resend verification email error:', resendRes.status, errText);
+      await logSystemError(db, {
+        source: 'email',
+        severity: 'error',
+        message: `Resend verification email failed (${resendRes.status})`,
+        path: '/api/auth/send-verification',
+        context: { status: resendRes.status, detail: errText.slice(0, 180) },
+      });
       return { sent: false, emailConfigured: true };
     }
     return { sent: true, emailConfigured: true };
   } catch (err) {
     console.error('Resend verification email fetch failed:', err);
+    await logSystemError(db, {
+      source: 'email',
+      severity: 'error',
+      message: err instanceof Error ? err.message : 'Verification email request failed',
+      path: '/api/auth/send-verification',
+      context: { kind: 'resend_fetch' },
+    });
     return { sent: false, emailConfigured: true };
   }
 }
@@ -873,8 +889,25 @@ async function sendPlatformSupportReceiptEmail(
         text: `Hi ${params.supporterName},\n\nThank you! You just helped keep TAP9JA free for everyone.\n\nAmount Paid: ${amountNgnFormatted}\nReference: ${params.reference}\nDate: ${dateFormatted}\n\nWith gratitude,\nThe TAP9JA Team`,
       }),
     });
-    return resendRes.ok;
-  } catch {
+    if (!resendRes.ok) {
+      await logSystemError(env.DB, {
+        source: 'email',
+        severity: 'error',
+        message: `Resend support receipt email failed (${resendRes.status})`,
+        path: '/api/payments/verify-platform-support',
+        context: { status: resendRes.status, reference: params.reference },
+      });
+      return false;
+    }
+    return true;
+  } catch (err) {
+    await logSystemError(env.DB, {
+      source: 'email',
+      severity: 'error',
+      message: err instanceof Error ? err.message : 'Support receipt email request failed',
+      path: '/api/payments/verify-platform-support',
+      context: { kind: 'resend_fetch', reference: params.reference },
+    });
     return false;
   }
 }
@@ -1002,10 +1035,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     return jsonResponse({ error: 'Service temporarily unavailable.' }, 500);
   }
 
+  let reqPath = '';
+  const reqMethod = (req.method || 'GET').toUpperCase();
   try {
     const url = new URL(req.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
-    const method = req.method.toUpperCase();
+    reqPath = path;
+    const method = reqMethod;
     const proPriceNgn = Math.max(100, Number(env.PRO_PRICE || 1000) || 1000);
 
   // Public runtime config (exposes ONLY Paystack public key, never secret keys)
@@ -1040,6 +1076,35 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       adsEnabled: true,
       adCode: codeRow?.value || '',
     });
+  }
+
+  // Public rate-limited frontend error report endpoint (sanitized, capped, no raw IP stored)
+  if (method === 'POST' && path === '/api/public/error-report') {
+    const ipHash = await hashIp(extractClientIp(req));
+    if (!allowPublicErrorReport(ipHash)) {
+      return jsonResponse({ error: 'Too many error reports. Please try again later.' }, 429);
+    }
+
+    const body = await parseJsonBody<{
+      message?: string;
+      path?: string;
+      severity?: string;
+      context?: Record<string, unknown>;
+    }>(req);
+    if (!body || typeof body.message !== 'string' || !body.message.trim()) {
+      return jsonResponse({ error: 'Error message is required.' }, 400);
+    }
+
+    const severity = body.severity === 'warning' ? 'warning' : 'error';
+    await logSystemError(env.DB, {
+      source: 'frontend',
+      severity,
+      message: body.message.slice(0, 400),
+      path: typeof body.path === 'string' ? body.path.slice(0, 180) : '',
+      context: body.context && typeof body.context === 'object' ? body.context : {},
+    });
+
+    return jsonResponse({ ok: true });
   }
 
   // Public Admin Product Promo Config (active products + enabled switch + delay only; never exposes analytics or secrets)
@@ -1600,6 +1665,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     if (!resendRes.ok) {
       const errText = await resendRes.text().catch(() => '');
       console.error('Resend API error:', resendRes.status, errText);
+      await logSystemError(env.DB, {
+        source: 'email',
+        severity: 'error',
+        message: `Resend password reset email failed (${resendRes.status})`,
+        path: '/api/auth/forgot-password',
+        context: { status: resendRes.status, detail: errText.slice(0, 180) },
+      });
       await env.DB.prepare('UPDATE password_resets SET used = 1 WHERE id = ?').bind(resetId).run();
       return jsonResponse({ error: 'Failed to deliver reset email. Please try again in a moment.' }, 502);
     }
@@ -1930,6 +2002,31 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     }
 
     const activePro = isProActive(user.is_pro, user.pro_expires_at);
+    if (!activePro) {
+      if (Number(user.email_verified ?? 1) === 0) {
+        return jsonResponse(
+          {
+            error: 'Please verify your email address before adding store products.',
+            code: 'EMAIL_NOT_VERIFIED',
+          },
+          403
+        );
+      }
+
+      const currentScore = Number(user.abuse_score ?? 0);
+      const currentStatus = user.account_status || deriveAccountStatus(currentScore);
+      if (getFreeLinkLimit(currentStatus, currentScore) === 0) {
+        return jsonResponse(
+          {
+            error:
+              'This free account is restricted from adding products due to multi-account protection. Upgrade this account to Pro ₦1,000/month to unlock unlimited products.',
+            code: 'ACCOUNT_RESTRICTED',
+          },
+          403
+        );
+      }
+    }
+
     const activeCountRow = await env.DB.prepare(
       'SELECT COUNT(*) as total FROM products WHERE user_id = ? AND is_active = 1'
     )
@@ -2763,6 +2860,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
     const verification = await verifyPaystackTransaction(reference, secretKey);
     if (!verification.ok || !verification.amountKobo || verification.amountKobo < 10000) {
+      await logSystemError(env.DB, {
+        source: 'payment',
+        severity: 'error',
+        message: verification.error || 'Tip Paystack verification failed (below minimum or unverified)',
+        path: '/api/payments/verify-tip',
+        context: { reference, creatorUsername: creator.username, amountKobo: verification.amountKobo ?? null },
+      });
       return jsonResponse(
         { error: verification.error || 'Could not verify payment with Paystack (minimum ₦100).' },
         400
@@ -2857,6 +2961,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     const expectedKobo = proPriceNgn * 100;
     const verification = await verifyPaystackTransaction(reference, secretKey);
     if (!verification.ok || !verification.amountKobo || verification.amountKobo < expectedKobo) {
+      await logSystemError(env.DB, {
+        source: 'payment',
+        severity: 'error',
+        message: verification.error || 'Pro subscription Paystack verification failed',
+        path: '/api/payments/verify-pro',
+        context: { reference, userId: user.id, amountKobo: verification.amountKobo ?? null },
+      });
       return jsonResponse(
         { error: verification.error || `Payment amount must be at least ₦${proPriceNgn} for Pro.` },
         400
@@ -2964,6 +3075,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
     const verification = await verifyPaystackTransaction(reference, secretKey);
     if (!verification.ok || !verification.amountKobo || verification.amountKobo < Number(product.price_kobo)) {
+      await logSystemError(env.DB, {
+        source: 'payment',
+        severity: 'error',
+        message: verification.error || 'Product purchase Paystack verification failed',
+        path: '/api/payments/verify-product',
+        context: { reference, productId: product.id, amountKobo: verification.amountKobo ?? null },
+      });
       return jsonResponse(
         { error: verification.error || 'Could not verify full product payment with Paystack.' },
         400
@@ -3072,6 +3190,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
     const verification = await verifyPaystackTransaction(reference, secretKey);
     if (!verification.ok || !verification.amountKobo || verification.amountKobo < 10000) {
+      await logSystemError(env.DB, {
+        source: 'payment',
+        severity: 'error',
+        message: verification.error || 'Platform support Paystack verification failed',
+        path: '/api/payments/verify-platform-support',
+        context: { reference, amountKobo: verification.amountKobo ?? null },
+      });
       return jsonResponse(
         { error: verification.error || 'Could not verify support payment with Paystack (minimum ₦100).' },
         400
@@ -3108,6 +3233,12 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
   if (method === 'POST' && path === '/api/payments/webhook') {
     const secretKey = (env.PAYSTACK_SECRET_KEY || '').trim();
     if (!secretKey) {
+      await logSystemError(env.DB, {
+        source: 'webhook',
+        severity: 'error',
+        message: 'Paystack webhook received but PAYSTACK_SECRET_KEY is not configured',
+        path: '/api/payments/webhook',
+      });
       return jsonResponse({ error: 'Paystack secret key is not configured.' }, 500);
     }
 
@@ -3115,6 +3246,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     const signature = req.headers.get('x-paystack-signature') || '';
     const validSig = await verifyPaystackWebhookSignature(rawBody, signature, secretKey);
     if (!validSig) {
+      await logSystemError(env.DB, {
+        source: 'webhook',
+        severity: 'warning',
+        message: 'Invalid Paystack webhook signature rejected',
+        path: '/api/payments/webhook',
+        context: { hasSignature: Boolean(signature) },
+      });
       return jsonResponse({ error: 'Invalid Paystack webhook signature.' }, 401);
     }
 
@@ -3132,6 +3270,12 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     try {
       eventPayload = JSON.parse(rawBody);
     } catch {
+      await logSystemError(env.DB, {
+        source: 'webhook',
+        severity: 'warning',
+        message: 'Invalid JSON body in Paystack webhook',
+        path: '/api/payments/webhook',
+      });
       return jsonResponse({ error: 'Invalid JSON webhook body' }, 400);
     }
 
@@ -3275,6 +3419,132 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     }
     if (!isAdmin) return jsonResponse({ error: 'Admin authorization required.' }, 401);
 
+    // Admin System Health (booleans only — NEVER exposes secrets, keys, or admin email)
+    if (method === 'GET' && path === '/api/admin/health') {
+      let dbOk = false;
+      let openErrorsCount = 0;
+      try {
+        await env.DB.prepare('SELECT 1 AS ok').first();
+        dbOk = true;
+        const openRow = await env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM error_logs WHERE status = 'open'"
+        ).first<{ cnt: number }>();
+        openErrorsCount = Number(openRow?.cnt || 0);
+      } catch {
+        dbOk = false;
+      }
+
+      const pk = (env.PAYSTACK_PUBLIC_KEY || '').trim();
+      const sk = (env.PAYSTACK_SECRET_KEY || '').trim();
+      const pkMode = getPaystackKeyMode(pk);
+      const skMode = getPaystackKeyMode(sk);
+      const paystackPublicKeyConfigured = Boolean(pk);
+      const paystackSecretKeyConfigured = Boolean(sk);
+      const paystackKeyModeMatch = Boolean(pkMode && skMode && pkMode === skMode);
+      const paystackMode: 'live' | 'test' | 'unknown' | 'unconfigured' = !pk && !sk
+        ? 'unconfigured'
+        : pkMode || skMode || 'unknown';
+
+      const resendApiKeyConfigured = Boolean((env.RESEND_API_KEY || '').trim());
+      const jwtSecretConfigured = Boolean(env.JWT_SECRET && env.JWT_SECRET.trim().length >= 8);
+      const adminEmailConfigured = Boolean((env.OWNER_EMAIL || env.ADMIN_EMAIL || '').trim());
+      const adminPasswordConfigured = Boolean(env.ADMIN_PASSWORD && env.ADMIN_PASSWORD.length > 0);
+
+      return jsonResponse({
+        paystackMode,
+        openErrorsCount,
+        checks: {
+          dbOk,
+          paystackPublicKeyConfigured,
+          paystackSecretKeyConfigured,
+          paystackKeyModeMatch,
+          resendApiKeyConfigured,
+          jwtSecretConfigured,
+          adminEmailConfigured,
+          adminPasswordConfigured,
+        },
+      });
+    }
+
+    // Admin Error Logs List (filter by source/status)
+    if (method === 'GET' && path === '/api/admin/errors') {
+      const sourceParam = (url.searchParams.get('source') || '').trim().toLowerCase();
+      const statusParam = (url.searchParams.get('status') || '').trim().toLowerCase();
+      const allowedSources = ['frontend', 'api', 'payment', 'webhook', 'email'];
+      const allowedStatuses = ['open', 'resolved'];
+
+      const where: string[] = [];
+      const binds: string[] = [];
+      if (allowedSources.includes(sourceParam)) {
+        where.push('source = ?');
+        binds.push(sourceParam);
+      }
+      if (allowedStatuses.includes(statusParam)) {
+        where.push('status = ?');
+        binds.push(statusParam);
+      }
+
+      const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+      const listRes = await env.DB.prepare(
+        `SELECT id, source, severity, message, path, context_json, status, created_at, resolved_at
+         FROM error_logs
+         ${whereSql}
+         ORDER BY created_at DESC
+         LIMIT 200`
+      )
+        .bind(...binds)
+        .all<{
+          id: string;
+          source: string;
+          severity: string;
+          message: string;
+          path: string;
+          context_json: string;
+          status: string;
+          created_at: string;
+          resolved_at: string | null;
+        }>();
+
+      const [openRow, resolvedRow] = await Promise.all([
+        env.DB.prepare("SELECT COUNT(*) AS cnt FROM error_logs WHERE status = 'open'").first<{ cnt: number }>(),
+        env.DB.prepare("SELECT COUNT(*) AS cnt FROM error_logs WHERE status = 'resolved'").first<{ cnt: number }>(),
+      ]);
+
+      return jsonResponse({
+        errors: listRes.results || [],
+        openCount: Number(openRow?.cnt || 0),
+        resolvedCount: Number(resolvedRow?.cnt || 0),
+      });
+    }
+
+    // Admin Toggle Error Resolved / Open
+    const toggleErrMatch = path.match(/^\/api\/admin\/errors\/([^/]+)\/toggle-resolve$/);
+    if (method === 'POST' && toggleErrMatch) {
+      const errId = decodeURIComponent(toggleErrMatch[1]);
+      const existing = await env.DB.prepare('SELECT id, status FROM error_logs WHERE id = ?')
+        .bind(errId)
+        .first<{ id: string; status: string }>();
+      if (!existing) {
+        return jsonResponse({ error: 'Error log not found.' }, 404);
+      }
+      const nextStatus = existing.status === 'resolved' ? 'open' : 'resolved';
+      const resolvedAt = nextStatus === 'resolved' ? new Date().toISOString() : null;
+      await env.DB.prepare('UPDATE error_logs SET status = ?, resolved_at = ? WHERE id = ?')
+        .bind(nextStatus, resolvedAt, errId)
+        .run();
+      return jsonResponse({ id: errId, status: nextStatus, resolved_at: resolvedAt });
+    }
+
+    // Admin Clear Resolved Error Logs ONLY (never deletes open logs or any user data)
+    if (method === 'DELETE' && path === '/api/admin/errors/clear-resolved') {
+      const countRow = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM error_logs WHERE status = 'resolved'"
+      ).first<{ cnt: number }>();
+      const deleted = Number(countRow?.cnt || 0);
+      await env.DB.prepare("DELETE FROM error_logs WHERE status = 'resolved'").run();
+      return jsonResponse({ deleted });
+    }
+
     if (method === 'GET' && path === '/api/admin/overview') {
       // Sync all expired pros before reporting stats
       await env.DB.prepare(
@@ -3284,7 +3554,10 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         .run();
 
       const usersRes = await env.DB.prepare('SELECT * FROM users ORDER BY created_at DESC').all<UserRow>();
-      const users = usersRes.results.map(sanitizeUser);
+      const users = usersRes.results.map((row) => ({
+        ...sanitizeUser(row),
+        abuse_reasons: parseAbuseReasons(row.abuse_reasons),
+      }));
 
       const tipsRes = await env.DB.prepare('SELECT * FROM tips ORDER BY created_at DESC LIMIT 500').all<{
         id: string;
@@ -3445,6 +3718,134 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       return jsonResponse({ is_blocked: Boolean(nextBlocked) });
     }
 
+    // Admin Inspect User Anti-Abuse Events (NEVER returns raw hashes or password hashes)
+    const abuseEventsMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/abuse-events$/);
+    if (method === 'GET' && abuseEventsMatch) {
+      const userId = decodeURIComponent(abuseEventsMatch[1]);
+      const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first<UserRow>();
+      if (!target) return jsonResponse({ error: 'User not found' }, 404);
+
+      const eventsRes = await env.DB.prepare(
+        `SELECT id, event_type, score_delta, score_after, reason, created_at
+         FROM abuse_events
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 100`
+      )
+        .bind(userId)
+        .all<{
+          id: string;
+          event_type: string;
+          score_delta: number;
+          score_after: number;
+          reason: string;
+          created_at: string;
+        }>();
+
+      const safe = sanitizeUser(target);
+      const abuseReasons = parseAbuseReasons(target.abuse_reasons);
+
+      return jsonResponse({
+        user: {
+          ...safe,
+          abuse_reasons: abuseReasons,
+        },
+        abuse_score: safe.abuse_score,
+        account_status: safe.account_status,
+        email_verified: safe.email_verified,
+        abuse_reasons: abuseReasons,
+        abuse_events: eventsRes.results || [],
+      });
+    }
+
+    // Admin Manually Verify User Email
+    const verifyUserEmailMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/verify-email$/);
+    if (method === 'POST' && verifyUserEmailMatch) {
+      const userId = decodeURIComponent(verifyUserEmailMatch[1]);
+      const target = await env.DB.prepare('SELECT id, email_verified, abuse_score FROM users WHERE id = ?')
+        .bind(userId)
+        .first<{ id: string; email_verified: number; abuse_score: number }>();
+      if (!target) return jsonResponse({ error: 'User not found' }, 404);
+
+      await env.DB.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').bind(userId).run();
+      await env.DB.prepare('UPDATE email_verifications SET used = 1 WHERE user_id = ? AND used = 0')
+        .bind(userId)
+        .run();
+      await env.DB.prepare(
+        `INSERT INTO abuse_events (id, user_id, event_type, score_delta, score_after, reason, created_at)
+         VALUES (?, ?, 'admin_verify_email', 0, ?, 'admin_manual_email_verification', ?)`
+      )
+        .bind(generateId(), userId, Number(target.abuse_score ?? 0), new Date().toISOString())
+        .run();
+
+      return jsonResponse({ email_verified: true });
+    }
+
+    // Admin Reset / Clear False-Positive Abuse Score
+    const resetAbuseMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/reset-abuse$/);
+    if (method === 'POST' && resetAbuseMatch) {
+      const userId = decodeURIComponent(resetAbuseMatch[1]);
+      const target = await env.DB.prepare('SELECT id, abuse_score FROM users WHERE id = ?')
+        .bind(userId)
+        .first<{ id: string; abuse_score: number }>();
+      if (!target) return jsonResponse({ error: 'User not found' }, 404);
+
+      const oldScore = Number(target.abuse_score ?? 0);
+      const nowIso = new Date().toISOString();
+      await env.DB.prepare(
+        "UPDATE users SET abuse_score = 0, account_status = 'normal', abuse_reasons = '[]' WHERE id = ?"
+      )
+        .bind(userId)
+        .run();
+      await env.DB.prepare(
+        `INSERT INTO abuse_events (id, user_id, event_type, score_delta, score_after, reason, created_at)
+         VALUES (?, ?, 'admin_reset_abuse', ?, 0, 'admin_cleared_false_positive', ?)`
+      )
+        .bind(generateId(), userId, -oldScore, nowIso)
+        .run();
+
+      return jsonResponse({
+        abuse_score: 0,
+        account_status: 'normal',
+        abuse_reasons: [],
+      });
+    }
+
+    // Admin Manually Restrict Free Account With Reason
+    const restrictUserMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/restrict$/);
+    if (method === 'POST' && restrictUserMatch) {
+      const userId = decodeURIComponent(restrictUserMatch[1]);
+      const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first<UserRow>();
+      if (!target) return jsonResponse({ error: 'User not found' }, 404);
+
+      if (isProActive(target.is_pro, target.pro_expires_at)) {
+        return jsonResponse({ error: 'Cannot manually restrict an active Pro account.' }, 400);
+      }
+
+      const body = await parseJsonBody<{ reason?: string }>(req);
+      const rawReason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+      const reason = rawReason
+        ? rawReason.replace(/[\u0000-\u001F\u007F]/g, ' ').slice(0, 120)
+        : 'admin_manual_restriction';
+
+      const currentScore = Number(target.abuse_score ?? 0);
+      const updated = await recordAbuseDelta(env.DB, {
+        userId,
+        currentScore,
+        currentReasonsJson: target.abuse_reasons || '[]',
+        eventType: 'admin_manual_restrict',
+        scoreDelta: Math.max(0, 60 - currentScore),
+        reason,
+        forceRestricted: true,
+      });
+
+      return jsonResponse({
+        abuse_score: updated.abuseScore,
+        account_status: updated.accountStatus,
+        abuse_reasons: updated.abuseReasons,
+      });
+    }
+
     const delUserMatch = path.match(/^\/api\/admin\/users\/([^/]+)$/);
     if (method === 'DELETE' && delUserMatch) {
       const userId = delUserMatch[1];
@@ -3453,7 +3854,9 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       await env.DB.prepare('DELETE FROM page_views WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM link_clicks WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM email_verifications WHERE user_id = ?').bind(userId).run();
+      await env.DB.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM abuse_events WHERE user_id = ?').bind(userId).run();
+      // Keep device_tokens intact so persistent device tracking survives account deletion
       await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId).run();
       return jsonResponse({ deleted: true });
     }
@@ -3870,7 +4273,15 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
     return jsonResponse({ error: `Route not found: ${method} ${path}` }, 404);
   } catch (err) {
-    console.error('Unhandled API error:', err instanceof Error ? err.message : 'Unknown error');
+    const errMsg = err instanceof Error ? err.message : 'Unknown error';
+    console.error('Unhandled API error:', errMsg);
+    await logSystemError(env.DB, {
+      source: 'api',
+      severity: 'error',
+      message: errMsg,
+      path: reqPath,
+      context: { method: reqMethod },
+    });
     return jsonResponse({ error: 'Internal server error' }, 500);
   }
 }

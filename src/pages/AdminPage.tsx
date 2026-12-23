@@ -1,4 +1,5 @@
 import {
+  Activity,
   Ban,
   CheckCircle2,
   CreditCard,
@@ -10,6 +11,7 @@ import {
   MousePointerClick,
   Palette,
   Search,
+  ShieldAlert,
   ShieldCheck,
   ShoppingBag,
   Trash2,
@@ -18,20 +20,24 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
+import { AdminHealthErrorsPanel } from '../components/AdminHealthErrorsPanel';
 import { AdminPromoManager } from '../components/AdminPromoManager';
+import { AdminUserAbuseModal } from '../components/AdminUserAbuseModal';
 import { BrandMark } from '../components/BrandMark';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { PasswordInput } from '../components/PasswordInput';
 import {
   apiFetch,
   getAdminToken,
   setAdminToken,
+  type AdminHealthPayload,
   type AdminPromoOverview,
   type UserProfile,
 } from '../lib/api';
 import { usePageResumeRefresh } from '../lib/usePageResumeRefresh';
 import { formatNairaFromKobo, PRODUCT_TYPES, THEMES, type ProductType, type ThemeId } from '../shared/platforms';
 
-type AdminTab = 'stats' | 'users' | 'products' | 'tips' | 'payouts' | 'pro' | 'ads' | 'promo';
+type AdminTab = 'stats' | 'users' | 'products' | 'tips' | 'payouts' | 'pro' | 'ads' | 'promo' | 'health';
 
 interface AdminOverview {
   stats: {
@@ -46,7 +52,7 @@ interface AdminOverview {
     totalPlatformSupportKobo?: number;
     totalPlatformSupportCount?: number;
   };
-  users: UserProfile[];
+  users: Array<UserProfile & { abuse_reasons?: string[] }>;
   tips: Array<{
     id: string;
     to_username: string;
@@ -127,11 +133,16 @@ export default function AdminPage() {
 
   // Filters
   const [userSearch, setUserSearch] = useState('');
+  const [userFilter, setUserFilter] = useState<'all' | 'free' | 'pro' | 'blocked' | 'flagged' | 'unverified'>('all');
+  const [inspectUserId, setInspectUserId] = useState<string | null>(null);
   const [tipSearch, setTipSearch] = useState('');
   const [tipDateFilter, setTipDateFilter] = useState('');
   const [tipMinNgn, setTipMinNgn] = useState('');
   const [selectedPayoutIds, setSelectedPayoutIds] = useState<string[]>([]);
   const [markingPaid, setMarkingPaid] = useState(false);
+  const [payoutHistorySearch, setPayoutHistorySearch] = useState('');
+  const [pendingDeleteUser, setPendingDeleteUser] = useState<{ id: string; username: string } | null>(null);
+  const [deletingUser, setDeletingUser] = useState(false);
 
   // Ad Settings state (stored in DB; NEVER rendered/executed inside Admin Console)
   const [adsEnabled, setAdsEnabled] = useState(false);
@@ -142,6 +153,9 @@ export default function AdminPage() {
   // Admin Product Promo & Analytics state
   const [promoData, setPromoData] = useState<AdminPromoOverview | null>(null);
 
+  // Admin System Health & Error Tracking badge count
+  const [openErrorsCount, setOpenErrorsCount] = useState(0);
+
   const lastLoadedAtRef = useRef<number>(0);
 
   const loadOverview = useCallback(async (options?: { silent?: boolean }) => {
@@ -149,12 +163,13 @@ export default function AdminPage() {
     if (!getAdminToken()) return;
     if (!silent) setLoading(true);
     try {
-      const [res, adRes, promoRes] = await Promise.all([
+      const [res, adRes, promoRes, healthRes] = await Promise.all([
         apiFetch<AdminOverview>('/api/admin/overview', { authMode: 'admin' }),
         apiFetch<{ adsEnabled: boolean; adCode: string; updatedAt: string | null }>('/api/admin/ad-settings', {
           authMode: 'admin',
         }),
         apiFetch<AdminPromoOverview>('/api/admin/promo-products', { authMode: 'admin' }),
+        apiFetch<AdminHealthPayload>('/api/admin/health', { authMode: 'admin' }).catch(() => null),
       ]);
       lastLoadedAtRef.current = Date.now();
       setData(res);
@@ -162,6 +177,9 @@ export default function AdminPage() {
       setAdCode(adRes.adCode);
       setAdUpdatedAt(adRes.updatedAt);
       setPromoData(promoRes);
+      if (healthRes) {
+        setOpenErrorsCount(healthRes.openErrorsCount ?? 0);
+      }
     } catch (err) {
       const status = (err as Error & { status?: number })?.status;
       if (status === 401 || status === 403) {
@@ -224,10 +242,24 @@ export default function AdminPage() {
     await loadOverview();
   };
 
-  const handleDeleteUser = async (userId: string, username: string) => {
-    if (!window.confirm(`Delete @${username} and all their links permanently?`)) return;
-    await apiFetch(`/api/admin/users/${userId}`, { method: 'DELETE', authMode: 'admin' });
-    await loadOverview();
+  const handleDeleteUser = (userId: string, username: string) => {
+    setPendingDeleteUser({ id: userId, username });
+  };
+
+  const confirmDeleteUser = async () => {
+    if (!pendingDeleteUser) return;
+    const { id, username } = pendingDeleteUser;
+    setDeletingUser(true);
+    try {
+      await apiFetch(`/api/admin/users/${id}`, { method: 'DELETE', authMode: 'admin' });
+      setPendingDeleteUser(null);
+      setMessage(`Deleted @${username} and their links.`);
+      await loadOverview();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Failed to delete user.');
+    } finally {
+      setDeletingUser(false);
+    }
   };
 
   const handleMarkPaid = async () => {
@@ -275,11 +307,39 @@ export default function AdminPage() {
     }
   };
 
+  const sortedPayoutQueue = useMemo(() => {
+    if (!data) return [];
+    return [...data.payoutQueue].sort((a, b) => {
+      const aReq = a.payout_requested_at ? Date.parse(a.payout_requested_at) : NaN;
+      const bReq = b.payout_requested_at ? Date.parse(b.payout_requested_at) : NaN;
+      const aHas = Number.isFinite(aReq);
+      const bHas = Number.isFinite(bReq);
+      if (aHas && !bHas) return -1;
+      if (!aHas && bHas) return 1;
+      if (aHas && bHas) return aReq - bReq;
+      return b.pending_balance_kobo - a.pending_balance_kobo;
+    });
+  }, [data]);
+
+  const filteredPayoutHistory = useMemo(() => {
+    if (!data) return [];
+    const q = payoutHistorySearch.trim().toLowerCase();
+    if (!q) return data.payoutHistory;
+    return data.payoutHistory.filter(
+      (p) =>
+        (p.username || '').toLowerCase().includes(q) ||
+        (p.bank_name || '').toLowerCase().includes(q) ||
+        (p.bank_code || '').toLowerCase().includes(q) ||
+        (p.account_number || '').toLowerCase().includes(q) ||
+        (p.account_name || '').toLowerCase().includes(q)
+    );
+  }, [data, payoutHistorySearch]);
+
   const handleExportCsv = () => {
     if (!data) return;
     const rows = [
       ['username', 'bank_code', 'bank_name', 'account_number', 'account_name', 'amount_ngn', 'requested_at'],
-      ...data.payoutQueue.map((u) => [
+      ...sortedPayoutQueue.map((u) => [
         u.username,
         u.bank_code || '',
         u.bank_name || '',
@@ -299,17 +359,62 @@ export default function AdminPage() {
     URL.revokeObjectURL(url);
   };
 
+  const handleExportPayoutHistoryCsv = () => {
+    if (filteredPayoutHistory.length === 0) return;
+    const rows = [
+      ['username', 'bank_code', 'bank_name', 'account_number', 'account_name', 'amount_ngn', 'paid_at'],
+      ...filteredPayoutHistory.map((p) => [
+        p.username || '',
+        p.bank_code || '',
+        p.bank_name || '',
+        p.account_number || '',
+        p.account_name || '',
+        (Number(p.amount_kobo) / 100).toFixed(2),
+        p.paid_at || '',
+      ]),
+    ];
+    const csv = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `tap9ja-payout-history-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const userFilterCounts = useMemo(() => {
+    const users = data?.users || [];
+    return {
+      all: users.length,
+      free: users.filter((u) => !u.is_pro).length,
+      pro: users.filter((u) => u.is_pro).length,
+      blocked: users.filter((u) => u.is_blocked).length,
+      flagged: users.filter((u) => u.account_status === 'suspect' || u.account_status === 'restricted').length,
+      unverified: users.filter((u) => u.email_verified === false).length,
+    };
+  }, [data]);
+
   const filteredUsers = useMemo(() => {
     if (!data) return [];
     const q = userSearch.trim().toLowerCase();
-    if (!q) return data.users;
-    return data.users.filter(
-      (u) =>
-        u.username.toLowerCase().includes(q) ||
-        u.email.toLowerCase().includes(q) ||
-        u.name.toLowerCase().includes(q)
-    );
-  }, [data, userSearch]);
+    return data.users.filter((u) => {
+      if (userFilter === 'free' && u.is_pro) return false;
+      if (userFilter === 'pro' && !u.is_pro) return false;
+      if (userFilter === 'blocked' && !u.is_blocked) return false;
+      if (userFilter === 'flagged' && u.account_status !== 'suspect' && u.account_status !== 'restricted') return false;
+      if (userFilter === 'unverified' && u.email_verified !== false) return false;
+      if (
+        q &&
+        !u.username.toLowerCase().includes(q) &&
+        !u.email.toLowerCase().includes(q) &&
+        !u.name.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [data, userSearch, userFilter]);
 
   const filteredTips = useMemo(() => {
     if (!data) return [];
@@ -431,9 +536,16 @@ export default function AdminPage() {
               label: `Product Promo (${promoData?.products.length ?? 0}/10)`,
               icon: MousePointerClick,
             },
+            {
+              id: 'health' as AdminTab,
+              label: 'Health & Errors',
+              icon: Activity,
+              badge: openErrorsCount > 0 ? openErrorsCount : 0,
+            },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
+            const badgeCount = 'badge' in item ? item.badge ?? 0 : 0;
             return (
               <button
                 key={item.id}
@@ -452,6 +564,15 @@ export default function AdminPage() {
               >
                 <Icon className="h-4 w-4" />
                 <span>{item.label}</span>
+                {badgeCount > 0 && (
+                  <span
+                    className={`min-w-5 h-5 px-1.5 rounded-full text-[11px] font-bold inline-flex items-center justify-center ${
+                      active ? 'bg-white text-red-600' : 'bg-red-600 text-white'
+                    }`}
+                  >
+                    {badgeCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -569,17 +690,46 @@ export default function AdminPage() {
             {/* TAB B: USERS */}
             {tab === 'users' && (
               <div className="rounded-3xl bg-white border border-slate-200 overflow-hidden">
-                <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <h2 className="text-base font-display font-bold">All Creators ({filteredUsers.length})</h2>
-                  <div className="relative w-full sm:w-72">
-                    <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={userSearch}
-                      onChange={(e) => setUserSearch(e.target.value)}
-                      placeholder="Search username or email..."
-                      className="w-full h-10 pl-10 pr-4 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                    />
+                <div className="p-5 border-b border-slate-200 space-y-3.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <h2 className="text-base font-display font-bold">All Creators ({filteredUsers.length})</h2>
+                    <div className="relative w-full sm:w-72">
+                      <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={userSearch}
+                        onChange={(e) => setUserSearch(e.target.value)}
+                        placeholder="Search username or email..."
+                        className="w-full h-10 pl-10 pr-4 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(
+                      [
+                        { id: 'all', label: `All (${userFilterCounts.all})` },
+                        { id: 'free', label: `Free (${userFilterCounts.free})` },
+                        { id: 'pro', label: `Pro (${userFilterCounts.pro})` },
+                        { id: 'blocked', label: `Blocked (${userFilterCounts.blocked})` },
+                        { id: 'flagged', label: `Flagged (${userFilterCounts.flagged})` },
+                        { id: 'unverified', label: `Unverified (${userFilterCounts.unverified})` },
+                      ] as const
+                    ).map((pill) => (
+                      <button
+                        key={pill.id}
+                        type="button"
+                        onClick={() => setUserFilter(pill.id)}
+                        className={`h-8 px-3 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                          userFilter === pill.id
+                            ? pill.id === 'flagged'
+                              ? 'bg-red-600 text-white'
+                              : 'bg-slate-950 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {pill.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
                 <div className="overflow-x-auto">
@@ -588,64 +738,121 @@ export default function AdminPage() {
                       <tr>
                         <th className="px-5 py-3 font-semibold">Username</th>
                         <th className="px-5 py-3 font-semibold">Email</th>
-                        <th className="px-5 py-3 font-semibold">Pro</th>
-                        <th className="px-5 py-3 font-semibold text-right">Pending</th>
-                        <th className="px-5 py-3 font-semibold text-right">Earnings</th>
-                        <th className="px-5 py-3 font-semibold text-right">Views</th>
-                        <th className="px-5 py-3 font-semibold">Joined</th>
+                        <th className="px-4 py-3 font-semibold">Verified</th>
+                        <th className="px-4 py-3 font-semibold">Status</th>
+                        <th className="px-4 py-3 font-semibold text-right">Score</th>
+                        <th className="px-4 py-3 font-semibold">Pro</th>
+                        <th className="px-4 py-3 font-semibold text-right">Pending</th>
+                        <th className="px-4 py-3 font-semibold text-right">Earnings</th>
+                        <th className="px-4 py-3 font-semibold text-right">Views</th>
+                        <th className="px-4 py-3 font-semibold">Joined</th>
                         <th className="px-5 py-3 font-semibold text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredUsers.map((u) => (
-                        <tr key={u.id} className="hover:bg-slate-50/70">
-                          <td className="px-5 py-3 font-semibold">
-                            <Link to={`/u/${u.username}`} target="_blank" className="text-emerald-700 hover:underline">
-                              @{u.username}
-                            </Link>
-                          </td>
-                          <td className="px-5 py-3 text-slate-600">{u.email}</td>
-                          <td className="px-5 py-3 text-xs font-semibold">
-                            {u.is_pro ? (
-                              <span className="text-purple-700">Pro</span>
-                            ) : (
-                              <span className="text-slate-500">Free</span>
-                            )}
-                          </td>
-                          <td className="px-5 py-3 text-right font-mono-nums">
-                            {formatNairaFromKobo(u.pending_balance_kobo)}
-                          </td>
-                          <td className="px-5 py-3 text-right font-mono-nums">
-                            {formatNairaFromKobo(u.total_earnings_kobo)}
-                          </td>
-                          <td className="px-5 py-3 text-right font-mono-nums">{u.total_views}</td>
-                          <td className="px-5 py-3 text-xs font-mono-nums text-slate-500">
-                            {new Date(u.created_at).toLocaleDateString('en-NG')}
-                          </td>
-                          <td className="px-5 py-3 text-right space-x-1.5 whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleBlock(u.id)}
-                              className={`h-8 px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1 ${
-                                u.is_blocked
-                                  ? 'bg-emerald-50 text-emerald-700'
-                                  : 'bg-amber-50 text-amber-800'
-                              }`}
-                            >
-                              <Ban className="h-3.5 w-3.5" />
-                              {u.is_blocked ? 'Unblock' : 'Block'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteUser(u.id, u.username)}
-                              className="h-8 px-2.5 rounded-xl bg-red-50 text-red-700 text-xs font-semibold inline-flex items-center gap-1"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              Delete
-                            </button>
+                      {filteredUsers.length === 0 ? (
+                        <tr>
+                          <td colSpan={11} className="px-5 py-8 text-center text-slate-500">
+                            No creators match this filter.
                           </td>
                         </tr>
-                      ))}
+                      ) : (
+                        filteredUsers.map((u) => {
+                          const acctStatus = u.account_status || 'normal';
+                          const verified = u.email_verified !== false;
+                          const score = Number(u.abuse_score ?? 0);
+                          return (
+                            <tr key={u.id} className="hover:bg-slate-50/70">
+                              <td className="px-5 py-3 font-semibold">
+                                <Link to={`/u/${u.username}`} target="_blank" className="text-emerald-700 hover:underline">
+                                  @{u.username}
+                                </Link>
+                              </td>
+                              <td className="px-5 py-3 text-slate-600">{u.email}</td>
+                              <td className="px-4 py-3 text-[11px] font-bold whitespace-nowrap">
+                                {verified ? (
+                                  <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700">
+                                    Verified
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800">
+                                    Unverified
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 text-[11px] font-bold whitespace-nowrap">
+                                {acctStatus === 'restricted' ? (
+                                  <span className="px-2 py-0.5 rounded-md bg-red-100 text-red-700">
+                                    Restricted
+                                  </span>
+                                ) : acctStatus === 'suspect' ? (
+                                  <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800">
+                                    Suspect
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600">
+                                    Normal
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 text-right font-mono-nums text-xs font-bold text-slate-700">
+                                {score}
+                              </td>
+                              <td className="px-4 py-3 text-xs font-semibold">
+                                {u.is_pro ? (
+                                  <span className="text-purple-700">Pro</span>
+                                ) : (
+                                  <span className="text-slate-500">Free</span>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 text-right font-mono-nums">
+                                {formatNairaFromKobo(u.pending_balance_kobo)}
+                              </td>
+                              <td className="px-4 py-3 text-right font-mono-nums">
+                                {formatNairaFromKobo(u.total_earnings_kobo)}
+                              </td>
+                              <td className="px-4 py-3 text-right font-mono-nums">{u.total_views}</td>
+                              <td className="px-4 py-3 text-xs font-mono-nums text-slate-500">
+                                {new Date(u.created_at).toLocaleDateString('en-NG')}
+                              </td>
+                              <td className="px-5 py-3 text-right space-x-1.5 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectUserId(u.id)}
+                                  className={`h-8 px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                                    acctStatus !== 'normal' || !verified
+                                      ? 'bg-red-50 text-red-700 hover:bg-red-100'
+                                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                  }`}
+                                >
+                                  <ShieldAlert className="h-3.5 w-3.5" />
+                                  Inspect
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleBlock(u.id)}
+                                  className={`h-8 px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                                    u.is_blocked
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : 'bg-amber-50 text-amber-800'
+                                  }`}
+                                >
+                                  <Ban className="h-3.5 w-3.5" />
+                                  {u.is_blocked ? 'Unblock' : 'Block'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteUser(u.id, u.username)}
+                                  className="h-8 px-2.5 rounded-xl bg-red-50 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  Delete
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -863,17 +1070,18 @@ export default function AdminPage() {
                   <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h2 className="text-base font-display font-bold">
-                        Pending Creator Payouts ({data.payoutQueue.length})
+                        Pending Creator Payouts ({sortedPayoutQueue.length})
                       </h2>
                       <p className="text-xs text-slate-500">
-                        Select creators after transferring via your bank app, then click Mark as Paid.
+                        Creators who requested payout are sorted to the top. Select after transferring via your bank
+                        app, then click Mark as Paid.
                       </p>
                     </div>
                     <div className="flex items-center gap-2.5">
                       <button
                         type="button"
                         onClick={handleExportCsv}
-                        disabled={data.payoutQueue.length === 0}
+                        disabled={sortedPayoutQueue.length === 0}
                         className="h-10 px-4 rounded-2xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 disabled:opacity-45"
                       >
                         <Download className="h-4 w-4" />
@@ -900,14 +1108,15 @@ export default function AdminPage() {
                               type="checkbox"
                               aria-label="Select all payouts"
                               checked={
-                                data.payoutQueue.length > 0 && selectedPayoutIds.length === data.payoutQueue.length
+                                sortedPayoutQueue.length > 0 && selectedPayoutIds.length === sortedPayoutQueue.length
                               }
                               onChange={(e) =>
-                                setSelectedPayoutIds(e.target.checked ? data.payoutQueue.map((u) => u.id) : [])
+                                setSelectedPayoutIds(e.target.checked ? sortedPayoutQueue.map((u) => u.id) : [])
                               }
                             />
                           </th>
                           <th className="px-5 py-3 font-semibold">Username</th>
+                          <th className="px-5 py-3 font-semibold">Requested</th>
                           <th className="px-5 py-3 font-semibold">Bank Code / Name</th>
                           <th className="px-5 py-3 font-semibold">Account Number</th>
                           <th className="px-5 py-3 font-semibold">Account Name</th>
@@ -915,14 +1124,14 @@ export default function AdminPage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {data.payoutQueue.length === 0 ? (
+                        {sortedPayoutQueue.length === 0 ? (
                           <tr>
-                            <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
+                            <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
                               No pending payouts right now.
                             </td>
                           </tr>
                         ) : (
-                          data.payoutQueue.map((u) => {
+                          sortedPayoutQueue.map((u) => {
                             const checked = selectedPayoutIds.includes(u.id);
                             return (
                               <tr key={u.id} className="hover:bg-slate-50/70">
@@ -938,6 +1147,17 @@ export default function AdminPage() {
                                   />
                                 </td>
                                 <td className="px-5 py-3 font-semibold">@{u.username}</td>
+                                <td className="px-5 py-3 whitespace-nowrap">
+                                  {u.payout_requested_at ? (
+                                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-emerald-100 text-emerald-800">
+                                      Requested {new Date(u.payout_requested_at).toLocaleDateString('en-NG')}
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 text-slate-500">
+                                      Not requested yet
+                                    </span>
+                                  )}
+                                </td>
                                 <td className="px-5 py-3 text-slate-600">
                                   {u.bank_code ? `${u.bank_code} · ${u.bank_name}` : 'Bank not set'}
                                 </td>
@@ -949,6 +1169,85 @@ export default function AdminPage() {
                               </tr>
                             );
                           })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Completed Payout History Table */}
+                <div className="rounded-3xl bg-white border border-slate-200 overflow-hidden">
+                  <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-base font-display font-bold">
+                        Completed Payout History ({filteredPayoutHistory.length}
+                        {payoutHistorySearch.trim() ? ` of ${data.payoutHistory.length}` : ''})
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Record of all creator payouts marked as paid.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="relative">
+                        <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={payoutHistorySearch}
+                          onChange={(e) => setPayoutHistorySearch(e.target.value)}
+                          placeholder="Search user, bank, acct..."
+                          className="h-10 pl-9 pr-3 w-56 rounded-2xl border border-slate-200 bg-slate-50 text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleExportPayoutHistoryCsv}
+                        disabled={filteredPayoutHistory.length === 0}
+                        className="h-10 px-4 rounded-2xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 disabled:opacity-45"
+                      >
+                        <Download className="h-4 w-4" />
+                        Export CSV
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="bg-slate-50 text-xs text-slate-500">
+                        <tr>
+                          <th className="px-5 py-3 font-semibold">Username</th>
+                          <th className="px-5 py-3 font-semibold">Bank Code / Name</th>
+                          <th className="px-5 py-3 font-semibold">Account Number</th>
+                          <th className="px-5 py-3 font-semibold">Account Name</th>
+                          <th className="px-5 py-3 font-semibold text-right">Amount Paid</th>
+                          <th className="px-5 py-3 font-semibold text-right">Paid Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredPayoutHistory.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
+                              {payoutHistorySearch.trim()
+                                ? 'No completed payouts match your search.'
+                                : 'No completed payouts recorded yet.'}
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredPayoutHistory.map((p) => (
+                            <tr key={p.id} className="hover:bg-slate-50/70">
+                              <td className="px-5 py-3 font-semibold">@{p.username}</td>
+                              <td className="px-5 py-3 text-slate-600">
+                                {p.bank_code ? `${p.bank_code} · ${p.bank_name}` : p.bank_name || '—'}
+                              </td>
+                              <td className="px-5 py-3 font-mono-nums">{p.account_number || '—'}</td>
+                              <td className="px-5 py-3">{p.account_name || '—'}</td>
+                              <td className="px-5 py-3 text-right font-mono-nums font-bold text-emerald-700">
+                                {formatNairaFromKobo(p.amount_kobo)}
+                              </td>
+                              <td className="px-5 py-3 text-right text-xs font-mono-nums text-slate-500">
+                                {new Date(p.paid_at).toLocaleDateString('en-NG')}
+                              </td>
+                            </tr>
+                          ))
                         )}
                       </tbody>
                     </table>
@@ -1078,6 +1377,14 @@ export default function AdminPage() {
                 onMessage={setMessage}
               />
             )}
+
+            {/* TAB H: SYSTEM HEALTH & ERROR TRACKING */}
+            {tab === 'health' && (
+              <AdminHealthErrorsPanel
+                onOpenCountChange={setOpenErrorsCount}
+                onMessage={setMessage}
+              />
+            )}
           </>
         ) : (
           <div className="rounded-3xl bg-white border border-slate-200 p-8 text-center space-y-4">
@@ -1094,6 +1401,30 @@ export default function AdminPage() {
           </div>
         )}
       </div>
+
+      <ConfirmModal
+        open={Boolean(pendingDeleteUser)}
+        title="Delete User Account"
+        message={
+          pendingDeleteUser
+            ? `Delete @${pendingDeleteUser.username} and all their links permanently? This cannot be undone.`
+            : ''
+        }
+        confirmLabel="Delete Permanently"
+        tone="danger"
+        loading={deletingUser}
+        onConfirm={confirmDeleteUser}
+        onCancel={() => {
+          if (!deletingUser) setPendingDeleteUser(null);
+        }}
+      />
+
+      <AdminUserAbuseModal
+        userId={inspectUserId}
+        onClose={() => setInspectUserId(null)}
+        onUpdated={() => loadOverview({ silent: true })}
+        onMessage={setMessage}
+      />
     </div>
   );
 }

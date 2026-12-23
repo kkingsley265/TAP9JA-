@@ -22,6 +22,7 @@ import {
   parsePromoVideoEmbed,
   sanitizeHttpUrl,
 } from '../shared/platforms';
+import { ConfirmModal } from './ConfirmModal';
 
 interface AdminPromoManagerProps {
   promoData: AdminPromoOverview | null;
@@ -139,6 +140,8 @@ export function AdminPromoManager({ promoData, onRefresh, onMessage }: AdminProm
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
   const [sortBy, setSortBy] = useState<'clicks' | 'order'>('clicks');
+  const [pendingDelete, setPendingDelete] = useState<AdminPromoProductRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const enabled = promoData?.enabled ?? false;
   const cooldownSeconds = promoData?.cooldownSeconds ?? 15;
@@ -285,18 +288,27 @@ export function AdminPromoManager({ promoData, onRefresh, onMessage }: AdminProm
     }
   };
 
-  const handleDeleteProduct = async (item: AdminPromoProductRecord) => {
-    if (!window.confirm(`Delete "${item.title}" and its click/impression history?`)) return;
+  const handleDeleteProduct = (item: AdminPromoProductRecord) => {
+    setPendingDelete(item);
+  };
+
+  const confirmDeleteProduct = async () => {
+    if (!pendingDelete) return;
+    const item = pendingDelete;
+    setDeleting(true);
     try {
       await apiFetch(`/api/admin/promo-products/${item.id}`, {
         method: 'DELETE',
         authMode: 'admin',
       });
       if (editingId === item.id) resetForm();
+      setPendingDelete(null);
       await onRefresh();
       onMessage(`Deleted "${item.title}".`);
     } catch (err) {
       onMessage(err instanceof Error ? err.message : 'Failed to delete product.');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -792,6 +804,23 @@ export function AdminPromoManager({ promoData, onRefresh, onMessage }: AdminProm
           </table>
         </div>
       </section>
+
+      <ConfirmModal
+        open={Boolean(pendingDelete)}
+        title="Delete Promo Product"
+        message={
+          pendingDelete
+            ? `Delete "${pendingDelete.title}" and its click/impression history? This cannot be undone.`
+            : ''
+        }
+        confirmLabel="Delete Product"
+        tone="danger"
+        loading={deleting}
+        onConfirm={confirmDeleteProduct}
+        onCancel={() => {
+          if (!deleting) setPendingDelete(null);
+        }}
+      />
     </div>
   );
 }

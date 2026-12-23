@@ -145,6 +145,51 @@ export interface AdminPromoOverview {
   products: AdminPromoProductRecord[];
 }
 
+export interface AdminErrorLog {
+  id: string;
+  source: 'frontend' | 'api' | 'payment' | 'webhook' | 'email';
+  severity: 'error' | 'warning';
+  message: string;
+  path: string;
+  context_json: string;
+  status: 'open' | 'resolved';
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface AdminHealthPayload {
+  paystackMode: 'live' | 'test' | 'unknown' | 'unconfigured';
+  openErrorsCount: number;
+  checks: {
+    dbOk: boolean;
+    paystackPublicKeyConfigured: boolean;
+    paystackSecretKeyConfigured: boolean;
+    paystackKeyModeMatch: boolean;
+    resendApiKeyConfigured: boolean;
+    jwtSecretConfigured: boolean;
+    adminEmailConfigured: boolean;
+    adminPasswordConfigured: boolean;
+  };
+}
+
+export interface AdminUserAbuseEvent {
+  id: string;
+  event_type: string;
+  score_delta: number;
+  score_after: number;
+  reason: string;
+  created_at: string;
+}
+
+export interface AdminUserAbuseDetails {
+  user: UserProfile & { abuse_reasons: string[] };
+  abuse_score: number;
+  account_status: 'normal' | 'suspect' | 'restricted';
+  email_verified: boolean;
+  abuse_reasons: string[];
+  abuse_events: AdminUserAbuseEvent[];
+}
+
 export interface ProductSaleRecord {
   id: string;
   product_id: string;

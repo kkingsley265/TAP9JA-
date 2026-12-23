@@ -639,6 +639,215 @@ async function runTests() {
     }
   });
 
+  await check('11. POST /api/products enforces email_verified & restricted guards for free users only', async () => {
+    const { db, sqlite } = createMemoryD1();
+    const env = makeEnv(db);
+
+    const reg1 = await callApi(env, '/api/auth/register', {
+      method: 'POST',
+      ip: '102.89.55.1',
+      body: {
+        name: 'Store Unverified',
+        username: 'storeunver',
+        email: 'storeunver@gmail.com',
+        password: 'Password123',
+        fingerprint: 'fp_store_guard_111',
+      },
+    });
+    const u1Id = String((reg1.data.user as Record<string, unknown>).id);
+    const t1 = String(reg1.data.token);
+
+    const sampleProduct = {
+      title: 'Test Ebook Guide',
+      description: 'Helpful guide',
+      price_ngn: 2000,
+      product_type: 'file',
+      external_url: 'https://example.com/guide.pdf',
+    };
+
+    // Unverified free user is blocked
+    const unverifiedRes = await callApi(env, '/api/products', {
+      method: 'POST',
+      token: t1,
+      body: sampleProduct,
+    });
+    assert.equal(unverifiedRes.status, 403);
+    assert.equal(unverifiedRes.data.code, 'EMAIL_NOT_VERIFIED');
+
+    // Verify email -> normal free user can create product
+    await seedAndVerifyEmail(sqlite, env, u1Id, t1);
+    const okFreeRes = await callApi(env, '/api/products', {
+      method: 'POST',
+      token: t1,
+      body: sampleProduct,
+    });
+    assert.equal(okFreeRes.status, 201);
+
+    // Restricted free user (even if email verified) is blocked
+    const reg2 = await callApi(env, '/api/auth/register', {
+      method: 'POST',
+      ip: '102.89.55.2',
+      body: {
+        name: 'Store Restricted',
+        username: 'storerestr',
+        email: 'storerestr@yahoo.com',
+        password: 'Password123',
+        fingerprint: 'fp_store_guard_111', // same device -> restricted
+      },
+    });
+    const u2Id = String((reg2.data.user as Record<string, unknown>).id);
+    const t2 = String(reg2.data.token);
+    await seedAndVerifyEmail(sqlite, env, u2Id, t2);
+
+    const restrictedRes = await callApi(env, '/api/products', {
+      method: 'POST',
+      token: t2,
+      body: sampleProduct,
+    });
+    assert.equal(restrictedRes.status, 403);
+    assert.equal(restrictedRes.data.code, 'ACCOUNT_RESTRICTED');
+
+    // Upgrading restricted user to Pro unlocks product creation
+    const futureExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    sqlite.prepare('UPDATE users SET is_pro = 1, pro_expires_at = ? WHERE id = ?').run(futureExpiry, u2Id);
+    const proRes = await callApi(env, '/api/products', {
+      method: 'POST',
+      token: t2,
+      body: sampleProduct,
+    });
+    assert.equal(proRes.status, 201);
+  });
+
+  await check('12. Admin abuse endpoints, abuse_reasons isolation, zero hash leaks & user delete cleanup', async () => {
+    const { db, sqlite } = createMemoryD1();
+    const env = makeEnv(db);
+
+    const reg = await callApi(env, '/api/auth/register', {
+      method: 'POST',
+      ip: '102.89.88.1',
+      body: {
+        name: 'Abuse Target',
+        username: 'abusetarget',
+        email: 'abusetarget@gmail.com',
+        password: 'Password123',
+        fingerprint: 'fp_abuse_target_999',
+        deviceToken: 'dt_persistent_device_token_1234567890abcdef',
+      },
+    });
+    const userId = String((reg.data.user as Record<string, unknown>).id);
+    const userToken = String(reg.data.token);
+
+    // /api/me must NOT expose abuse_reasons or raw hashes
+    const meRes = await callApi(env, '/api/me', { token: userToken });
+    const meText = JSON.stringify(meRes.data);
+    assert.equal('abuse_reasons' in (meRes.data.user as Record<string, unknown>), false);
+    assert.ok(!meText.includes('fingerprint_hash'));
+    assert.ok(!meText.includes('ip_hash'));
+    assert.ok(!meText.includes('device_token_hash'));
+
+    // Unauth admin abuse endpoints must return 401
+    for (const [m, p] of [
+      ['GET', `/api/admin/users/${userId}/abuse-events`],
+      ['POST', `/api/admin/users/${userId}/verify-email`],
+      ['POST', `/api/admin/users/${userId}/reset-abuse`],
+      ['POST', `/api/admin/users/${userId}/restrict`],
+    ] as const) {
+      const r = await callApi(env, p, { method: m });
+      assert.equal(r.status, 401);
+    }
+
+    const adminLogin = await callApi(env, '/api/admin/login', {
+      method: 'POST',
+      body: { email: 'owner@example-test.com', password: 'TestAdminPassword!2026' },
+    });
+    const adminToken = String(adminLogin.data.token);
+
+    // Admin overview includes abuse_reasons and NEVER raw hashes
+    const overview = await callApi(env, '/api/admin/overview', { token: adminToken });
+    const overviewText = JSON.stringify(overview.data);
+    assert.ok(!overviewText.includes('fingerprint_hash'));
+    assert.ok(!overviewText.includes('ip_hash'));
+    assert.ok(!overviewText.includes('device_token_hash'));
+    const overviewUser = (overview.data.users as Array<Record<string, unknown>>).find((u) => u.id === userId);
+    assert.ok(overviewUser && Array.isArray(overviewUser.abuse_reasons));
+
+    // Admin verify-email
+    const verifyRes = await callApi(env, `/api/admin/users/${userId}/verify-email`, {
+      method: 'POST',
+      token: adminToken,
+    });
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.data.email_verified, true);
+
+    // Admin manual restrict
+    const restrictRes = await callApi(env, `/api/admin/users/${userId}/restrict`, {
+      method: 'POST',
+      token: adminToken,
+      body: { reason: 'manual_spam_check' },
+    });
+    assert.equal(restrictRes.status, 200);
+    assert.equal(restrictRes.data.account_status, 'restricted');
+    assert.ok(Number(restrictRes.data.abuse_score) >= 60);
+
+    // Inspect abuse-events (zero hashes)
+    const inspectRes = await callApi(env, `/api/admin/users/${userId}/abuse-events`, {
+      token: adminToken,
+    });
+    assert.equal(inspectRes.status, 200);
+    const inspectText = JSON.stringify(inspectRes.data);
+    assert.ok(!inspectText.includes('fingerprint_hash'));
+    assert.ok(!inspectText.includes('ip_hash'));
+    assert.ok(!inspectText.includes('device_token_hash'));
+    assert.equal(inspectRes.data.email_verified, true);
+    assert.equal(inspectRes.data.account_status, 'restricted');
+    assert.ok((inspectRes.data.abuse_reasons as string[]).includes('manual_spam_check'));
+    assert.ok((inspectRes.data.abuse_events as unknown[]).length >= 2);
+
+    // Admin reset-abuse clears back to 0 / normal
+    const resetRes = await callApi(env, `/api/admin/users/${userId}/reset-abuse`, {
+      method: 'POST',
+      token: adminToken,
+    });
+    assert.equal(resetRes.status, 200);
+    assert.equal(resetRes.data.abuse_score, 0);
+    assert.equal(resetRes.data.account_status, 'normal');
+    assert.deepEqual(resetRes.data.abuse_reasons, []);
+
+    // Cannot manually restrict active Pro user
+    const futureExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    sqlite.prepare('UPDATE users SET is_pro = 1, pro_expires_at = ? WHERE id = ?').run(futureExpiry, userId);
+    const proRestrict = await callApi(env, `/api/admin/users/${userId}/restrict`, {
+      method: 'POST',
+      token: adminToken,
+      body: { reason: 'should_fail' },
+    });
+    assert.equal(proRestrict.status, 400);
+
+    // DELETE user cleans up password_resets while keeping device_tokens intact
+    sqlite
+      .prepare(
+        `INSERT INTO password_resets (id, user_id, email, code_hash, attempts, used, expires_at, created_at)
+         VALUES ('pr_test_1', ?, 'abusetarget@gmail.com', 'hash_abc', 0, 0, ?, ?)`
+      )
+      .run(userId, futureExpiry, new Date().toISOString());
+
+    const dtBefore = sqlite.prepare('SELECT COUNT(*) as cnt FROM device_tokens').get() as { cnt: number };
+    assert.ok(dtBefore.cnt >= 1);
+
+    const delRes = await callApi(env, `/api/admin/users/${userId}`, {
+      method: 'DELETE',
+      token: adminToken,
+    });
+    assert.equal(delRes.status, 200);
+
+    const prAfter = sqlite
+      .prepare('SELECT COUNT(*) as cnt FROM password_resets WHERE user_id = ?')
+      .get(userId) as { cnt: number };
+    const dtAfter = sqlite.prepare('SELECT COUNT(*) as cnt FROM device_tokens').get() as { cnt: number };
+    assert.equal(prAfter.cnt, 0, 'password_resets must be deleted');
+    assert.equal(dtAfter.cnt, dtBefore.cnt, 'device_tokens must survive user deletion');
+  });
+
   console.log(`\nALL ${passed.length} ANTI-ABUSE TESTS PASSED`);
 }
 
