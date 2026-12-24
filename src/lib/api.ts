@@ -7,6 +7,20 @@ export interface PublicConfig {
   paystackKeyMismatch?: boolean;
   proPriceNgn: number;
   proPriceKobo: number;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
+  registrationsEnabled?: boolean;
+  supportEmail?: string;
+  payoutScheduleText?: string;
+}
+
+export interface AdminSiteSettings {
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  registrationsEnabled: boolean;
+  supportEmail: string;
+  payoutScheduleText: string;
+  updatedAt: string | null;
 }
 
 export interface UserProfile {
@@ -36,6 +50,8 @@ export interface UserProfile {
   abuse_score?: number;
   account_status?: 'normal' | 'suspect' | 'restricted';
   free_link_limit?: number | null;
+  tips_enabled?: boolean;
+  min_tip_ngn?: number;
 }
 
 export interface CreatorLink {
@@ -69,6 +85,7 @@ export interface CreatorProduct {
   preview_url?: string;
   external_url: string;
   is_active: boolean;
+  position?: number;
   sales_count: number;
   created_at: string;
   updated_at: string;
@@ -190,6 +207,66 @@ export interface AdminUserAbuseDetails {
   abuse_events: AdminUserAbuseEvent[];
 }
 
+export interface AdminAuditLog {
+  id: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  target_label: string;
+  details_json: string;
+  created_at: string;
+}
+
+export interface AdminUserDetails {
+  user: UserProfile & { abuse_reasons: string[] };
+  links: Array<{
+    id: string;
+    title: string;
+    url: string;
+    platform: PlatformId;
+    is_active: boolean;
+    position: number;
+    clicks: number;
+    created_at: string;
+  }>;
+  // NEVER contains external_url (delivery link stays strictly private)
+  products: Array<{
+    id: string;
+    title: string;
+    description: string;
+    price_kobo: number;
+    product_type: ProductType;
+    cover_url: string;
+    preview_url: string;
+    is_active: boolean;
+    sales_count: number;
+    created_at: string;
+    updated_at: string;
+  }>;
+  stats: {
+    tipsCount: number;
+    tipEarningsKobo: number;
+    salesCount: number;
+    storeEarningsKobo: number;
+  };
+  payouts: Array<{
+    id: string;
+    bank_code: string;
+    bank_name: string;
+    account_number: string;
+    account_name: string;
+    amount_kobo: number;
+    paid_at: string;
+  }>;
+  antiAbuse: {
+    email_verified: boolean;
+    abuse_score: number;
+    account_status: 'normal' | 'suspect' | 'restricted';
+    abuse_reasons: string[];
+    eventsCount: number;
+  };
+}
+
 export interface ProductSaleRecord {
   id: string;
   product_id: string;
@@ -218,6 +295,8 @@ export interface PublicBioResponse {
     pro_expires_at?: string | null;
     verified_tick: boolean;
     show_watermark: boolean;
+    tips_enabled?: boolean;
+    min_tip_ngn?: number;
   };
   links: Array<{
     id: string;
@@ -228,6 +307,46 @@ export interface PublicBioResponse {
     clicks: number;
   }>;
   products?: PublicProduct[];
+}
+
+export interface NotificationItem {
+  id: string;
+  kind: 'tip' | 'sale' | 'payout' | 'pro' | 'info';
+  title: string;
+  message: string;
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface ProPaymentHistoryItem {
+  id: string;
+  amount_kobo: number;
+  paystack_reference: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface SiteAnnouncement {
+  enabled: boolean;
+  message: string;
+  tone: 'info' | 'success' | 'warning';
+  updatedAt: string | null;
+}
+
+export type SupportTicketType = 'support' | 'report_profile' | 'payout_help';
+
+export interface SupportTicket {
+  id: string;
+  ticket_type: SupportTicketType;
+  name: string;
+  email: string;
+  target_username: string;
+  subject: string;
+  message: string;
+  status: 'open' | 'resolved';
+  admin_note: string;
+  created_at: string;
+  resolved_at: string | null;
 }
 
 const USER_TOKEN_KEY = 'tap9ja_token';

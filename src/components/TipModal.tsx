@@ -7,12 +7,16 @@ interface TipModalProps {
   onClose: () => void;
   username: string;
   creatorName: string;
+  minTipNgn?: number;
 }
 
-const PRESET_AMOUNTS = [500, 1000, 2000];
-
-export function TipModal({ open, onClose, username, creatorName }: TipModalProps) {
-  const [amountNgn, setAmountNgn] = useState<number>(1000);
+export function TipModal({ open, onClose, username, creatorName, minTipNgn = 100 }: TipModalProps) {
+  const safeMinTip = Math.max(100, Math.round(Number(minTipNgn) || 100));
+  const presetAmounts =
+    safeMinTip <= 500
+      ? [500, 1000, 2000]
+      : [safeMinTip, safeMinTip * 2, safeMinTip * 5];
+  const [amountNgn, setAmountNgn] = useState<number>(Math.max(1000, safeMinTip));
   const [customInput, setCustomInput] = useState<string>('');
   const [fromName, setFromName] = useState<string>('');
   const [fromEmail, setFromEmail] = useState<string>('');
@@ -26,10 +30,11 @@ export function TipModal({ open, onClose, username, creatorName }: TipModalProps
     if (!open) return;
     setError('');
     setSuccessInfo(null);
+    setAmountNgn((prev) => (prev < safeMinTip ? safeMinTip : prev));
     apiFetch<PublicConfig>('/api/config', { authMode: 'none' })
       .then(setConfig)
       .catch(() => setConfig(null));
-  }, [open]);
+  }, [open, safeMinTip]);
 
   if (!open) return null;
 
@@ -39,8 +44,8 @@ export function TipModal({ open, onClose, username, creatorName }: TipModalProps
     e.preventDefault();
     setError('');
 
-    if (!Number.isFinite(effectiveAmount) || effectiveAmount < 100) {
-      setError('Minimum tip amount is ₦100.');
+    if (!Number.isFinite(effectiveAmount) || effectiveAmount < safeMinTip) {
+      setError(`Minimum tip amount is ₦${safeMinTip.toLocaleString('en-NG')}.`);
       return;
     }
     const email = fromEmail.trim();
@@ -196,7 +201,7 @@ export function TipModal({ open, onClose, username, creatorName }: TipModalProps
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-2">Choose amount (NGN)</label>
               <div className="grid grid-cols-3 gap-2.5 mb-2.5">
-                {PRESET_AMOUNTS.map((amt) => {
+                {presetAmounts.map((amt) => {
                   const selected = !customInput.trim() && amountNgn === amt;
                   return (
                     <button
@@ -219,11 +224,11 @@ export function TipModal({ open, onClose, username, creatorName }: TipModalProps
               </div>
               <input
                 type="number"
-                min={100}
+                min={safeMinTip}
                 step={50}
                 value={customInput}
                 onChange={(e) => setCustomInput(e.target.value)}
-                placeholder="Or enter custom amount (₦100 min)"
+                placeholder={`Or enter custom amount (₦${safeMinTip.toLocaleString('en-NG')} min)`}
                 className="w-full h-11 px-4 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-500 font-mono-nums"
               />
             </div>

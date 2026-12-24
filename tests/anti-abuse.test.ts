@@ -848,6 +848,219 @@ async function runTests() {
     assert.equal(dtAfter.cnt, dtBefore.cnt, 'device_tokens must survive user deletion');
   });
 
+  await check('13. Rate limits enforce 429 without raw IPs & Admin CSV/JSON export masks emails with zero secret leaks', async () => {
+    const { db, sqlite } = createMemoryD1();
+    await ensureSchema(db);
+    const env = makeEnv(db);
+
+    // 1. rate_limits table exists automatically
+    const rlTable = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'rate_limits'")
+      .get() as { name: string } | undefined;
+    assert.ok(rlTable, 'rate_limits table must be auto-created');
+
+    // 2. Seed a creator, product with secret external_url, link, tip, sale, pro_payment, support, payout
+    const adminLoginOk = await callApi(env, '/api/admin/login', {
+      method: 'POST',
+      ip: '203.0.113.10',
+      body: { email: 'owner@example-test.com', password: 'TestAdminPassword!2026' },
+    });
+    assert.equal(adminLoginOk.status, 200);
+    const adminToken = String(adminLoginOk.data.token);
+
+    const now = new Date().toISOString();
+    const future = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO users (
+          id, username, name, email, password_hash, bio, avatar_url, theme,
+          is_pro, pro_expires_at, is_blocked, email_verified, account_status,
+          abuse_score, created_at
+        ) VALUES ('u_exp_1', 'exportcreator', 'Export Creator', 'creator@gmail.com', 'secret_pw_hash_xyz', '', '', 'classic',
+          1, ?, 0, 1, 'normal', 0, ?)`
+      )
+      .run(future, now);
+
+    sqlite
+      .prepare(
+        `INSERT INTO products (
+          id, user_id, username, title, description, price_kobo, product_type, external_url, is_active, created_at, updated_at
+        ) VALUES ('p_exp_1', 'u_exp_1', 'exportcreator', 'VIP Pack', 'Secret pack', 500000, 'file', 'https://secret.example/delivery-token-999', 1, ?, ?)`
+      )
+      .run(now, now);
+
+    sqlite
+      .prepare(
+        `INSERT INTO tips (
+          id, to_user_id, to_username, from_name, from_email, message, amount_kobo, commission_kobo, net_kobo, paystack_reference, status, created_at
+        ) VALUES ('t_exp_1', 'u_exp_1', 'exportcreator', '=FORMULA_NAME', 'tipper@gmail.com', 'Big fan', 100000, 10000, 90000, 'ref_tip_1', 'success', ?)`
+      )
+      .run(now);
+
+    sqlite
+      .prepare(
+        `INSERT INTO product_sales (
+          id, product_id, product_title, product_type, seller_id, seller_username, buyer_email, amount_kobo, commission_kobo, net_kobo, paystack_reference, status, created_at
+        ) VALUES ('s_exp_1', 'p_exp_1', 'VIP Pack', 'file', 'u_exp_1', 'exportcreator', 'buyer_secret@gmail.com', 500000, 50000, 450000, 'ref_sale_1', 'success', ?)`
+      )
+      .run(now);
+
+    sqlite
+      .prepare(
+        `INSERT INTO pro_payments (
+          id, user_id, username, amount_kobo, paystack_reference, expires_at, created_at
+        ) VALUES ('pro_exp_1', 'u_exp_1', 'exportcreator', 100000, 'ref_pro_1', ?, ?)`
+      )
+      .run(future, now);
+
+    sqlite
+      .prepare(
+        `INSERT INTO platform_supports (
+          id, supporter_name, supporter_email, source_username, amount_kobo, paystack_reference, receipt_sent, status, created_at
+        ) VALUES ('sup_exp_1', 'Kind Fan', 'supporter_secret@gmail.com', 'exportcreator', 200000, 'ref_sup_1', 1, 'success', ?)`
+      )
+      .run(now);
+
+    sqlite
+      .prepare(
+        `INSERT INTO payouts (
+          id, user_id, username, bank_code, bank_name, account_number, account_name, amount_kobo, paid_at
+        ) VALUES ('pay_exp_1', 'u_exp_1', 'exportcreator', '058', 'GTBank', '0123456789', 'Export Creator', 90000, ?)`
+      )
+      .run(now);
+
+    sqlite
+      .prepare(
+        `INSERT INTO links (id, user_id, title, url, platform, position, is_active, created_at)
+         VALUES ('lnk_exp_1', 'u_exp_1', 'My Site', 'https://example.com', 'website', 0, 1, ?)`
+      )
+      .run(now);
+
+    // 3. Admin export endpoints reject unauthenticated callers (401)
+    for (const exportType of ['users', 'tips', 'sales', 'pro', 'supports', 'payouts']) {
+      const unauthReq = new Request(`http://localhost:3000/api/admin/export/${exportType}`, { method: 'GET' });
+      const unauthRes = await handleApiRequest(unauthReq, env);
+      assert.equal(unauthRes.status, 401, `export/${exportType} must require admin auth`);
+    }
+
+    // 4. Admin CSV exports return safe CSV with masked emails and zero secrets/hashes
+    const forbiddenSubstrings = [
+      'https://secret.example/delivery-token-999',
+      'external_url',
+      'secret_pw_hash_xyz',
+      'password_hash',
+      'fingerprint_hash',
+      'ip_hash',
+      'device_token_hash',
+      'tipper@gmail.com',
+      'buyer_secret@gmail.com',
+      'supporter_secret@gmail.com',
+    ];
+
+    for (const exportType of ['users', 'tips', 'sales', 'pro', 'supports', 'payouts']) {
+      const req = new Request(`http://localhost:3000/api/admin/export/${exportType}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const res = await handleApiRequest(req, env);
+      assert.equal(res.status, 200, `export/${exportType} CSV should return 200`);
+      assert.ok((res.headers.get('Content-Type') || '').includes('text/csv'));
+      const csvText = await res.text();
+      assert.ok(csvText.split('\n').length >= 2, `export/${exportType} CSV must contain header + data`);
+      for (const bad of forbiddenSubstrings) {
+        assert.ok(!csvText.includes(bad), `export/${exportType} CSV leaked forbidden value: ${bad}`);
+      }
+      if (exportType === 'tips') {
+        assert.ok(csvText.includes("'=FORMULA_NAME"), 'CSV must neutralize formula injection');
+      }
+    }
+
+    // 5. JSON pagination mode works safely
+    const pagedRes = await callApi(env, '/api/admin/export/users?format=json&limit=1&offset=0', {
+      token: adminToken,
+    });
+    assert.equal(pagedRes.status, 200);
+    const pagedRows = pagedRes.data.rows as Array<Record<string, unknown>>;
+    assert.equal(pagedRows.length, 1);
+    assert.equal('fingerprint_hash' in pagedRows[0], false, 'fingerprint_hash must never leak');
+    assert.equal('ip_hash' in pagedRows[0], false, 'ip_hash must never leak');
+    assert.equal('device_token_hash' in pagedRows[0], false, 'device_token_hash must never leak');
+    assert.equal('password_hash' in pagedRows[0], false, 'password_hash must never leak');
+    assert.ok(Array.isArray(pagedRows[0].abuse_reasons), 'admin export may include abuse_reasons');
+
+    // 6. Rate limits enforce 429 on all 5 protected endpoints
+    const rawIp = '203.0.113.55';
+
+    // Login: 15 allowed, 16th -> 429
+    let login429 = 0;
+    for (let i = 0; i < 16; i++) {
+      const r = await callApi(env, '/api/auth/login', {
+        method: 'POST',
+        ip: rawIp,
+        body: { email: 'victim@gmail.com', password: 'WrongPassword1!' },
+      });
+      if (r.status === 429) login429++;
+    }
+    assert.ok(login429 >= 1, 'POST /api/auth/login must return 429 after 15 attempts');
+
+    // Admin login: 8 allowed, 9th -> 429
+    let admin429 = 0;
+    for (let i = 0; i < 9; i++) {
+      const r = await callApi(env, '/api/admin/login', {
+        method: 'POST',
+        ip: rawIp,
+        body: { email: 'owner@example-test.com', password: 'wrong' },
+      });
+      if (r.status === 429) admin429++;
+    }
+    assert.ok(admin429 >= 1, 'POST /api/admin/login must return 429 after 8 attempts');
+
+    // Register: 10 allowed, 11th -> 429
+    let reg429 = 0;
+    for (let i = 0; i < 11; i++) {
+      const r = await callApi(env, '/api/auth/register', {
+        method: 'POST',
+        ip: rawIp,
+        body: { username: `rluser${i}`, email: `rl${i}@bad-domain`, password: 'short' },
+      });
+      if (r.status === 429) reg429++;
+    }
+    assert.ok(reg429 >= 1, 'POST /api/auth/register must return 429 after 10 attempts');
+
+    // Public click: 60 allowed, 61st -> 429
+    let click429 = 0;
+    for (let i = 0; i < 61; i++) {
+      const r = await callApi(env, '/api/public/click', {
+        method: 'POST',
+        ip: rawIp,
+        body: { linkId: 'lnk_exp_1' },
+      });
+      if (r.status === 429) click429++;
+    }
+    assert.ok(click429 >= 1, 'POST /api/public/click must return 429 after 60 requests');
+
+    // Promo event: 60 allowed, 61st -> 429
+    let promo429 = 0;
+    for (let i = 0; i < 61; i++) {
+      const r = await callApi(env, '/api/public/promo/event', {
+        method: 'POST',
+        ip: rawIp,
+        body: { promoId: 'nonexistent', eventType: 'impression' },
+      });
+      if (r.status === 429) promo429++;
+    }
+    assert.ok(promo429 >= 1, 'POST /api/public/promo/event must return 429 after 60 requests');
+
+    // 7. Raw IP addresses must NEVER be stored in rate_limits
+    const rlRows = sqlite.prepare('SELECT bucket_key FROM rate_limits').all() as Array<{ bucket_key: string }>;
+    assert.ok(rlRows.length > 0, 'expected rate_limits rows to be created');
+    for (const row of rlRows) {
+      assert.ok(!row.bucket_key.includes(rawIp), 'raw IP must never appear in rate_limits');
+      assert.ok(!row.bucket_key.includes('203.0.113.10'), 'raw IP must never appear in rate_limits');
+      assert.ok(!row.bucket_key.includes('victim@gmail.com'), 'raw email must never appear in rate_limits');
+    }
+  });
+
   console.log(`\nALL ${passed.length} ANTI-ABUSE TESTS PASSED`);
 }
 

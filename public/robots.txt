@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Allow: /terms
+Allow: /privacy
+Allow: /contact
+Allow: /u/
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /api/
+
+Sitemap: https://tap9ja.com/sitemap.xml

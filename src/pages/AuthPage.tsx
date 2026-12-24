@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { BrandMark } from '../components/BrandMark';
 import { PasswordInput } from '../components/PasswordInput';
+import { useSiteConfig } from '../components/SiteConfigGate';
 import { apiFetch, getUserToken, setUserToken, type UserProfile } from '../lib/api';
 import {
   generateDeviceFingerprint,
@@ -16,6 +17,7 @@ interface AuthPageProps {
 
 export default function AuthPage({ mode }: AuthPageProps) {
   const navigate = useNavigate();
+  const { registrationsEnabled } = useSiteConfig();
   const [searchParams] = useSearchParams();
   const initialUsername = (searchParams.get('username') || '').toLowerCase().replace(/[^a-z0-9_]/g, '');
 
@@ -25,6 +27,7 @@ export default function AuthPage({ mode }: AuthPageProps) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const signupsPaused = mode === 'register' && registrationsEnabled === false;
 
   const [usernameStatus, setUsernameStatus] = useState<{
     checking: boolean;
@@ -61,6 +64,10 @@ export default function AuthPage({ mode }: AuthPageProps) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (signupsPaused) {
+      setError('New creator signups are temporarily paused. Please check back later.');
+      return;
+    }
     setError('');
     setLoading(true);
 
@@ -137,6 +144,16 @@ export default function AuthPage({ mode }: AuthPageProps) {
               ? 'One link for your socials, music, shop, and Paystack tips.'
               : 'Sign in to manage your links, profile, and Naira earnings.'}
           </p>
+
+          {signupsPaused && (
+            <div className="mt-5 rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs text-amber-950 leading-relaxed">
+              New creator signups are temporarily paused. Already have an account?{' '}
+              <Link to="/login" className="font-bold text-amber-900 underline">
+                Log in here
+              </Link>
+              .
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             {mode === 'register' && (
@@ -242,7 +259,7 @@ export default function AuthPage({ mode }: AuthPageProps) {
 
             <button
               type="submit"
-              disabled={loading || (mode === 'register' && usernameStatus.available === false)}
+              disabled={loading || signupsPaused || (mode === 'register' && usernameStatus.available === false)}
               className="w-full h-12 rounded-2xl bg-gradient-to-r from-emerald-600 to-purple-700 text-white text-sm font-semibold hover:opacity-95 transition-opacity inline-flex items-center justify-center gap-2 disabled:opacity-60"
             >
               {loading ? (

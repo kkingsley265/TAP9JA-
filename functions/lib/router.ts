@@ -42,7 +42,12 @@ import {
   recordAbuseDelta,
 } from './antiAbuse.ts';
 import { ensureSchema, type D1DatabaseLike } from './db.ts';
-import { allowPublicErrorReport, logSystemError } from './errorTracker.ts';
+import {
+  allowPublicErrorReport,
+  logSystemError,
+  redactSensitiveText,
+  sanitizeContextObject,
+} from './errorTracker.ts';
 
 export interface EnvBindings {
   DB: D1DatabaseLike;
@@ -91,6 +96,8 @@ interface UserRow {
   device_token_hash?: string;
   last_login_at?: string | null;
   last_login_device_hash?: string;
+  tips_enabled?: number;
+  min_tip_ngn?: number;
 }
 
 interface LinkRow {
@@ -117,6 +124,7 @@ interface ProductRow {
   preview_url: string;
   external_url: string;
   is_active: number;
+  position?: number;
   sales_count: number;
   created_at: string;
   updated_at: string;
@@ -189,7 +197,133 @@ function sanitizeUser(row: UserRow) {
     abuse_score: abuseScore,
     account_status: accountStatus,
     free_link_limit: activePro ? null : getFreeLinkLimit(accountStatus, abuseScore),
+    tips_enabled: Number(row.tips_enabled ?? 1) === 1,
+    min_tip_ngn: Math.max(100, Number(row.min_tip_ngn ?? 100)),
   };
+}
+
+async function createUserNotification(
+  db: D1DatabaseLike,
+  entry: {
+    userId: string;
+    kind: 'tip' | 'sale' | 'payout' | 'pro' | 'info';
+    title: string;
+    message: string;
+  }
+): Promise<void> {
+  try {
+    const safeTitle = redactSensitiveText(entry.title, 100) || 'Update';
+    const safeMessage = redactSensitiveText(entry.message, 280);
+    await db
+      .prepare(
+        `INSERT INTO notifications (id, user_id, kind, title, message, is_read, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?)`
+      )
+      .bind(generateId(), entry.userId, entry.kind, safeTitle, safeMessage, new Date().toISOString())
+      .run();
+  } catch {
+    // Notifications must never crash primary payments or admin actions
+  }
+}
+
+async function logAdminAction(
+  db: D1DatabaseLike,
+  entry: {
+    action: string;
+    targetType: string;
+    targetId?: string;
+    targetLabel?: string;
+    details?: Record<string, unknown>;
+  }
+): Promise<void> {
+  try {
+    const safeAction = redactSensitiveText(entry.action, 60) || 'admin_action';
+    const safeTargetType = redactSensitiveText(entry.targetType, 40) || 'system';
+    const safeTargetId = redactSensitiveText(entry.targetId || '', 80);
+    const safeTargetLabel = redactSensitiveText(entry.targetLabel || '', 120);
+    const detailsJson = JSON.stringify(sanitizeContextObject(entry.details)).slice(0, 1500);
+    await db
+      .prepare(
+        `INSERT INTO admin_audit_logs (id, action, target_type, target_id, target_label, details_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        generateId(),
+        safeAction,
+        safeTargetType,
+        safeTargetId,
+        safeTargetLabel,
+        detailsJson,
+        new Date().toISOString()
+      )
+      .run();
+  } catch {
+    // Audit logging must never disrupt the admin action
+  }
+}
+
+async function checkRateLimit(
+  db: D1DatabaseLike,
+  bucketKey: string,
+  maxRequests: number,
+  windowSeconds: number
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  try {
+    // Gently prune stale buckets older than 2 hours (never touches user data)
+    if (Math.random() < 0.05) {
+      const staleCutoff = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString();
+      await db.prepare('DELETE FROM rate_limits WHERE updated_at < ?').bind(staleCutoff).run();
+    }
+
+    const existing = await db
+      .prepare('SELECT count, window_start FROM rate_limits WHERE bucket_key = ?')
+      .bind(bucketKey)
+      .first<{ count: number; window_start: string }>();
+
+    if (!existing) {
+      await db
+        .prepare(
+          'INSERT OR REPLACE INTO rate_limits (bucket_key, count, window_start, updated_at) VALUES (?, 1, ?, ?)'
+        )
+        .bind(bucketKey, nowIso, nowIso)
+        .run();
+      return { allowed: true, retryAfterSeconds: 0 };
+    }
+
+    const windowStartMs = Date.parse(existing.window_start);
+    const windowMs = windowSeconds * 1000;
+    if (!Number.isFinite(windowStartMs) || nowMs - windowStartMs >= windowMs) {
+      await db
+        .prepare('UPDATE rate_limits SET count = 1, window_start = ?, updated_at = ? WHERE bucket_key = ?')
+        .bind(nowIso, nowIso, bucketKey)
+        .run();
+      return { allowed: true, retryAfterSeconds: 0 };
+    }
+
+    if (Number(existing.count) >= maxRequests) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((windowStartMs + windowMs - nowMs) / 1000));
+      return { allowed: false, retryAfterSeconds };
+    }
+
+    await db
+      .prepare('UPDATE rate_limits SET count = count + 1, updated_at = ? WHERE bucket_key = ?')
+      .bind(nowIso, bucketKey)
+      .run();
+    return { allowed: true, retryAfterSeconds: 0 };
+  } catch {
+    // Never lock out legitimate users on transient rate-limit DB errors
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+}
+
+function escapeCsvCell(value: unknown, isNumeric = false): string {
+  let text = String(value ?? '');
+  if (!isNumeric && /^[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`;
+  }
+  return `"${text.replace(/"/g, '""')}"`;
 }
 
 async function issueAndSendVerificationCode(
@@ -579,6 +713,13 @@ async function recordVerifiedTip(
     .bind(netKobo, netKobo, params.creator.id)
     .run();
 
+  await createUserNotification(db, {
+    userId: params.creator.id,
+    kind: 'tip',
+    title: `New ₦${Math.round(amountKobo / 100).toLocaleString('en-NG')} tip received`,
+    message: `${params.fromName || 'Supporter'} sent you a tip. ₦${Math.round(netKobo / 100).toLocaleString('en-NG')} added to your Pending Balance.`,
+  });
+
   return { status: 'credited', amountKobo, commissionKobo, netKobo };
 }
 
@@ -805,6 +946,13 @@ async function recordVerifiedProductSale(
     )
     .bind(netKobo, netKobo, params.seller.id)
     .run();
+
+  await createUserNotification(db, {
+    userId: params.seller.id,
+    kind: 'sale',
+    title: `Store sale: ${params.product.title}`,
+    message: `Paid ₦${Math.round(amountKobo / 100).toLocaleString('en-NG')}. ₦${Math.round(netKobo / 100).toLocaleString('en-NG')} added to your Pending Balance.`,
+  });
 
   return { status: 'credited', amountKobo, commissionKobo, netKobo };
 }
@@ -1044,7 +1192,40 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     const method = reqMethod;
     const proPriceNgn = Math.max(100, Number(env.PRO_PRICE || 1000) || 1000);
 
-  // Public runtime config (exposes ONLY Paystack public key, never secret keys)
+  // Helper for safe platform-wide site settings stored in app_settings
+  const loadSiteSettings = async () => {
+    const res = await env.DB.prepare(
+      `SELECT key, value, updated_at
+       FROM app_settings
+       WHERE key IN ('maintenance_mode', 'maintenance_message', 'registrations_enabled', 'support_email', 'payout_schedule_text')`
+    ).all<{ key: string; value: string; updated_at: string }>();
+
+    const map = new Map<string, string>();
+    let latestUpdatedAt: string | null = null;
+    for (const row of res.results || []) {
+      map.set(row.key, row.value);
+      if (row.updated_at && (!latestUpdatedAt || row.updated_at > latestUpdatedAt)) {
+        latestUpdatedAt = row.updated_at;
+      }
+    }
+
+    const maintenanceVal = map.get('maintenance_mode');
+    const regVal = map.get('registrations_enabled');
+    return {
+      maintenanceMode: maintenanceVal === '1' || maintenanceVal === 'true',
+      maintenanceMessage:
+        map.get('maintenance_message') ||
+        'TAP9JA is undergoing brief scheduled maintenance. Please check back shortly.',
+      registrationsEnabled: regVal !== '0' && regVal !== 'false',
+      supportEmail: map.get('support_email') || '',
+      payoutScheduleText:
+        map.get('payout_schedule_text') ||
+        'Payouts are processed every Friday to your Nigerian bank account.',
+      updatedAt: latestUpdatedAt,
+    };
+  };
+
+  // Public runtime config (exposes ONLY safe non-secret values, never secret keys)
   if (method === 'GET' && path === '/api/config') {
     const publicKey = (env.PAYSTACK_PUBLIC_KEY || '').trim();
     const secretKey = (env.PAYSTACK_SECRET_KEY || '').trim();
@@ -1052,6 +1233,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     const pkMode = getPaystackKeyMode(publicKey);
     const skMode = getPaystackKeyMode(secretKey);
     const paystackKeyMismatch = Boolean(pkMode && skMode && pkMode !== skMode);
+    const siteSettings = await loadSiteSettings();
     return jsonResponse({
       paystackPublicKey: publicKey,
       paystackConfigured: Boolean(publicKey && hasSecret && !paystackKeyMismatch),
@@ -1059,6 +1241,11 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       paystackKeyMismatch,
       proPriceNgn,
       proPriceKobo: proPriceNgn * 100,
+      maintenanceMode: siteSettings.maintenanceMode,
+      maintenanceMessage: siteSettings.maintenanceMessage,
+      registrationsEnabled: siteSettings.registrationsEnabled,
+      supportEmail: siteSettings.supportEmail,
+      payoutScheduleText: siteSettings.payoutScheduleText,
     });
   }
 
@@ -1105,6 +1292,63 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     });
 
     return jsonResponse({ ok: true });
+  }
+
+  // Public rate-limited support & profile report submission (hashed IP rate limit; no raw IP stored)
+  if (method === 'POST' && path === '/api/public/support') {
+    const ipHash = await hashIp(extractClientIp(req));
+    const supLimit = await checkRateLimit(env.DB, `support_ticket:${ipHash}`, 8, 3600);
+    if (!supLimit.allowed) {
+      return jsonResponse({ error: 'Too many requests submitted. Please wait a little before trying again.' }, 429);
+    }
+
+    const body = await parseJsonBody<{
+      ticket_type?: string;
+      name?: string;
+      email?: string;
+      target_username?: string;
+      subject?: string;
+      message?: string;
+    }>(req);
+    if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+    const rawType = typeof body.ticket_type === 'string' ? body.ticket_type.trim() : 'support';
+    if (!['support', 'report_profile', 'payout_help'].includes(rawType)) {
+      return jsonResponse({ error: 'Invalid request category.' }, 400);
+    }
+    const ticketType = rawType as 'support' | 'report_profile' | 'payout_help';
+
+    const name = typeof body.name === 'string' ? body.name.replace(/[\r\n\t]+/g, ' ').trim() : '';
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const rawTarget = typeof body.target_username === 'string' ? body.target_username.trim().replace(/^@+/, '').toLowerCase() : '';
+    const targetUsername = rawTarget.replace(/[^a-z0-9_.-]/g, '').slice(0, 32);
+    const subject = typeof body.subject === 'string' ? body.subject.replace(/[\r\n\t]+/g, ' ').trim() : '';
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+
+    if (name.length < 2 || name.length > 100) {
+      return jsonResponse({ error: 'Please enter your name (2 to 100 characters).' }, 400);
+    }
+    if (!email || email.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return jsonResponse({ error: 'Please enter a valid email address.' }, 400);
+    }
+    if (subject.length < 3 || subject.length > 140) {
+      return jsonResponse({ error: 'Please enter a brief subject (3 to 140 characters).' }, 400);
+    }
+    if (message.length < 10 || message.length > 2000) {
+      return jsonResponse({ error: 'Please describe your request (10 to 2,000 characters).' }, 400);
+    }
+
+    const id = generateId();
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO support_tickets (
+        id, ticket_type, name, email, target_username, subject, message, status, admin_note, created_at, resolved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, NULL)`
+    )
+      .bind(id, ticketType, name, email, targetUsername, subject, message, nowIso)
+      .run();
+
+    return jsonResponse({ ok: true, id, status: 'open', created_at: nowIso }, 201);
   }
 
   // Public Admin Product Promo Config (active products + enabled switch + delay only; never exposes analytics or secrets)
@@ -1158,6 +1402,12 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
   // Public Admin Promo Impression / Click tracking
   if (method === 'POST' && path === '/api/public/promo/event') {
+    const promoIpHash = await hashIp(extractClientIp(req));
+    const promoLimit = await checkRateLimit(env.DB, `promo_evt:${promoIpHash || 'anon'}`, 60, 60);
+    if (!promoLimit.allowed) {
+      return jsonResponse({ error: 'Too many requests. Please slow down.' }, 429);
+    }
+
     const body = await parseJsonBody<{
       productId?: string;
       eventType?: string;
@@ -1225,6 +1475,28 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
   // Register
   if (method === 'POST' && path === '/api/auth/register') {
+    const regIpHash = await hashIp(extractClientIp(req));
+    const regLimit = await checkRateLimit(env.DB, `register:${regIpHash || 'anon'}`, 10, 3600);
+    if (!regLimit.allowed) {
+      return jsonResponse(
+        { error: 'Too many signup attempts from this network. Please try again later.' },
+        429
+      );
+    }
+
+    const regFlagRow = await env.DB.prepare(
+      "SELECT value FROM app_settings WHERE key = 'registrations_enabled'"
+    ).first<{ value: string }>();
+    if (regFlagRow?.value === '0' || regFlagRow?.value === 'false') {
+      return jsonResponse(
+        {
+          error: 'New creator signups are temporarily paused. Please check back later.',
+          code: 'REGISTRATIONS_DISABLED',
+        },
+        403
+      );
+    }
+
     const body = await parseJsonBody<{
       username?: string;
       email?: string;
@@ -1502,6 +1774,21 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     const password = body.password || '';
     if (!email || !password) {
       return jsonResponse({ error: 'Email and password are required.' }, 400);
+    }
+
+    const loginIpHash = await hashIp(extractClientIp(req));
+    const loginEmailHash = await sha256Hex(`tap9ja_login_email:${email}`);
+    const loginLimit = await checkRateLimit(
+      env.DB,
+      `login:${loginIpHash || 'anon'}:${loginEmailHash.slice(0, 24)}`,
+      15,
+      900
+    );
+    if (!loginLimit.allowed) {
+      return jsonResponse(
+        { error: 'Too many login attempts. Please wait 15 minutes and try again.' },
+        429
+      );
     }
 
     const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<UserRow>();
@@ -1814,6 +2101,209 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     });
   }
 
+  // Public Broadcast Announcement (read-only banner for creator dashboards)
+  if (method === 'GET' && path === '/api/announcement') {
+    const enabledRow = await env.DB.prepare(
+      "SELECT value, updated_at FROM app_settings WHERE key = 'announcement_enabled'"
+    ).first<{ value: string; updated_at: string }>();
+    const msgRow = await env.DB.prepare(
+      "SELECT value, updated_at FROM app_settings WHERE key = 'announcement_message'"
+    ).first<{ value: string; updated_at: string }>();
+    const toneRow = await env.DB.prepare(
+      "SELECT value FROM app_settings WHERE key = 'announcement_tone'"
+    ).first<{ value: string }>();
+
+    const rawTone = toneRow?.value || 'info';
+    const tone: 'info' | 'success' | 'warning' =
+      rawTone === 'success' || rawTone === 'warning' ? rawTone : 'info';
+
+    return jsonResponse({
+      enabled: enabledRow?.value === '1' || enabledRow?.value === 'true',
+      message: msgRow?.value || '',
+      tone,
+      updatedAt: msgRow?.updated_at || enabledRow?.updated_at || null,
+    });
+  }
+
+  // Change own password (requires current password verified via PBKDF2)
+  if (method === 'POST' && path === '/api/auth/change-password') {
+    const user = await getAuthUser(req, env);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    const ipHash = await hashIp(extractClientIp(req));
+    const cpLimit = await checkRateLimit(env.DB, `change_pw:${ipHash}:${user.id}`, 10, 900);
+    if (!cpLimit.allowed) {
+      return jsonResponse({ error: 'Too many password change attempts. Please wait a few minutes.' }, 429);
+    }
+
+    const body = await parseJsonBody<{
+      currentPassword?: string;
+      newPassword?: string;
+      confirmPassword?: string;
+    }>(req);
+    if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+    const currentPassword = body.currentPassword || '';
+    const newPassword = body.newPassword || '';
+    const confirmPassword = body.confirmPassword || '';
+
+    if (!currentPassword) {
+      return jsonResponse({ error: 'Please enter your current password.' }, 400);
+    }
+    if (newPassword.length < 8) {
+      return jsonResponse({ error: 'New password must be at least 8 characters long.' }, 400);
+    }
+    if (newPassword !== confirmPassword) {
+      return jsonResponse({ error: 'New passwords do not match.' }, 400);
+    }
+    if (newPassword === currentPassword) {
+      return jsonResponse({ error: 'New password must be different from your current password.' }, 400);
+    }
+
+    const validCurrent = await verifyPassword(currentPassword, user.password_hash);
+    if (!validCurrent) {
+      return jsonResponse({ error: 'Current password is incorrect.' }, 400);
+    }
+
+    const nextHash = await hashPassword(newPassword);
+    await env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(nextHash, user.id).run();
+    await env.DB.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ?').bind(user.id).run();
+
+    return jsonResponse({ ok: true, message: 'Password updated successfully.' });
+  }
+
+  // Delete own account (requires password confirmation; keeps device_tokens & accounting history)
+  if (method === 'DELETE' && path === '/api/account') {
+    const user = await getAuthUser(req, env);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    const ipHash = await hashIp(extractClientIp(req));
+    const delLimit = await checkRateLimit(env.DB, `delete_acct:${ipHash}:${user.id}`, 8, 900);
+    if (!delLimit.allowed) {
+      return jsonResponse({ error: 'Too many attempts. Please wait a few minutes and try again.' }, 429);
+    }
+
+    const body = await parseJsonBody<{ password?: string }>(req);
+    const password = body?.password || '';
+    if (!password) {
+      return jsonResponse({ error: 'Please enter your current password to confirm account deletion.' }, 400);
+    }
+
+    const validPassword = await verifyPassword(password, user.password_hash);
+    if (!validPassword) {
+      return jsonResponse({ error: 'Password is incorrect. Account was not deleted.' }, 403);
+    }
+
+    const userId = user.id;
+    await env.DB.prepare('DELETE FROM links WHERE user_id = ?').bind(userId).run();
+    await env.DB.prepare('DELETE FROM products WHERE user_id = ?').bind(userId).run();
+    await env.DB.prepare('DELETE FROM notifications WHERE user_id = ?').bind(userId).run();
+    await env.DB.prepare('DELETE FROM page_views WHERE user_id = ?').bind(userId).run();
+    await env.DB.prepare('DELETE FROM link_clicks WHERE user_id = ?').bind(userId).run();
+    await env.DB.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(userId).run();
+    await env.DB.prepare('DELETE FROM email_verifications WHERE user_id = ?').bind(userId).run();
+    await env.DB.prepare('DELETE FROM abuse_events WHERE user_id = ?').bind(userId).run();
+    // Keep device_tokens and accounting tables (tips, product_sales, pro_payments, payouts) intact
+    await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId).run();
+
+    return jsonResponse({ deleted: true });
+  }
+
+  // Authenticated user's Pro payment history
+  if (method === 'GET' && path === '/api/pro/history') {
+    const user = await getAuthUser(req, env);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    const rowsRes = await env.DB.prepare(
+      `SELECT id, amount_kobo, paystack_reference, expires_at, created_at
+       FROM pro_payments
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT 100`
+    )
+      .bind(user.id)
+      .all<{
+        id: string;
+        amount_kobo: number;
+        paystack_reference: string;
+        expires_at: string;
+        created_at: string;
+      }>();
+
+    return jsonResponse({
+      payments: (rowsRes.results || []).map((p) => ({
+        id: p.id,
+        amount_kobo: Number(p.amount_kobo),
+        paystack_reference: p.paystack_reference,
+        expires_at: p.expires_at,
+        created_at: p.created_at,
+      })),
+    });
+  }
+
+  // Authenticated user's notifications
+  if (method === 'GET' && path === '/api/notifications') {
+    const user = await getAuthUser(req, env);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    const rowsRes = await env.DB.prepare(
+      `SELECT id, kind, title, message, is_read, created_at
+       FROM notifications
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT 50`
+    )
+      .bind(user.id)
+      .all<{
+        id: string;
+        kind: string;
+        title: string;
+        message: string;
+        is_read: number;
+        created_at: string;
+      }>();
+
+    const notifications = (rowsRes.results || []).map((n) => ({
+      id: n.id,
+      kind: (['tip', 'sale', 'payout', 'pro', 'info'].includes(n.kind) ? n.kind : 'info') as
+        | 'tip'
+        | 'sale'
+        | 'payout'
+        | 'pro'
+        | 'info',
+      title: n.title,
+      message: n.message,
+      is_read: Number(n.is_read) === 1,
+      created_at: n.created_at,
+    }));
+    const unreadCount = notifications.filter((n) => !n.is_read).length;
+
+    return jsonResponse({ notifications, unreadCount });
+  }
+
+  // Mark caller's notifications as read
+  if (method === 'POST' && path === '/api/notifications/mark-read') {
+    const user = await getAuthUser(req, env);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    const body = await parseJsonBody<{ ids?: string[] }>(req);
+    if (body?.ids && Array.isArray(body.ids) && body.ids.length > 0) {
+      for (const id of body.ids.slice(0, 100)) {
+        if (typeof id === 'string' && id.trim()) {
+          await env.DB.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
+            .bind(id.trim(), user.id)
+            .run();
+        }
+      }
+    } else {
+      await env.DB.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0')
+        .bind(user.id)
+        .run();
+    }
+
+    return jsonResponse({ ok: true });
+  }
+
   // Update creator profile
   if (method === 'PUT' && path === '/api/profile') {
     const user = await getAuthUser(req, env);
@@ -1830,6 +2320,8 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       bank_code?: string;
       account_number?: string;
       account_name?: string;
+      tips_enabled?: boolean;
+      min_tip_ngn?: number | string;
     }>(req);
     if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
 
@@ -1882,11 +2374,22 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       return jsonResponse({ error: 'Nigerian bank account number must be 10 digits.' }, 400);
     }
 
+    const tipsEnabled =
+      body.tips_enabled !== undefined ? (body.tips_enabled ? 1 : 0) : Number(user.tips_enabled ?? 1) === 1 ? 1 : 0;
+    let minTipNgn = Math.max(100, Math.round(Number(user.min_tip_ngn ?? 100)));
+    if (body.min_tip_ngn !== undefined) {
+      const parsedMin = Number(body.min_tip_ngn);
+      if (!Number.isFinite(parsedMin) || parsedMin < 100 || parsedMin > 1000000) {
+        return jsonResponse({ error: 'Minimum tip amount must be between ₦100 and ₦1,000,000.' }, 400);
+      }
+      minTipNgn = Math.round(parsedMin);
+    }
+
     await env.DB.prepare(
       `UPDATE users SET
         name = ?, bio = ?, avatar_url = ?, youtube_url = ?, spotify_url = ?,
         whatsapp_number = ?, theme = ?, bank_code = ?, bank_name = ?,
-        account_number = ?, account_name = ?
+        account_number = ?, account_name = ?, tips_enabled = ?, min_tip_ngn = ?
        WHERE id = ?`
     )
       .bind(
@@ -1901,6 +2404,8 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         bankName,
         accountNumber,
         accountName,
+        tipsEnabled,
+        minTipNgn,
         user.id
       )
       .run();
@@ -1916,7 +2421,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
     const activePro = isProActive(user.is_pro, user.pro_expires_at);
     const rowsRes = await env.DB.prepare(
-      'SELECT * FROM products WHERE user_id = ? ORDER BY created_at ASC'
+      'SELECT * FROM products WHERE user_id = ? ORDER BY position ASC, created_at ASC'
     )
       .bind(user.id)
       .all<ProductRow>();
@@ -1933,6 +2438,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       preview_url: p.preview_url || '',
       external_url: p.external_url,
       is_active: Boolean(p.is_active),
+      position: Number(p.position ?? 0),
       sales_count: Number(p.sales_count || 0),
       created_at: p.created_at,
       updated_at: p.updated_at,
@@ -2047,13 +2553,34 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     const priceKobo = Math.round(priceNgn * 100);
     const now = new Date().toISOString();
 
+    const maxProdPosRow = await env.DB.prepare(
+      'SELECT COALESCE(MAX(position), -1) as maxPos FROM products WHERE user_id = ?'
+    )
+      .bind(user.id)
+      .first<{ maxPos: number }>();
+    const nextPos = Number(maxProdPosRow?.maxPos ?? -1) + 1;
+
     await env.DB.prepare(
       `INSERT INTO products (
         id, user_id, username, title, description, price_kobo, product_type, cover_url, preview_url, external_url,
-        is_active, sales_count, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)`
+        is_active, position, sales_count, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?, ?)`
     )
-      .bind(id, user.id, user.username, title, description, priceKobo, productType, coverUrl, previewUrl, externalUrl, now, now)
+      .bind(
+        id,
+        user.id,
+        user.username,
+        title,
+        description,
+        priceKobo,
+        productType,
+        coverUrl,
+        previewUrl,
+        externalUrl,
+        nextPos,
+        now,
+        now
+      )
       .run();
 
     const created = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first<ProductRow>();
@@ -2065,12 +2592,58 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
               preview_url: created.preview_url || '',
               price_kobo: Number(created.price_kobo),
               is_active: Boolean(created.is_active),
+              position: Number(created.position ?? nextPos),
               sales_count: Number(created.sales_count || 0),
             }
           : null,
       },
       201
     );
+  }
+
+  // Reorder Store products (must stay before /api/products/:id match)
+  if (method === 'PUT' && path === '/api/products/reorder') {
+    const user = await getAuthUser(req, env);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    const body = await parseJsonBody<{ orderedIds?: string[] }>(req);
+    if (!body || !Array.isArray(body.orderedIds)) {
+      return jsonResponse({ error: 'orderedIds array is required.' }, 400);
+    }
+
+    for (let i = 0; i < body.orderedIds.length; i++) {
+      const pid = body.orderedIds[i];
+      if (typeof pid !== 'string' || !pid.trim()) continue;
+      await env.DB.prepare('UPDATE products SET position = ? WHERE id = ? AND user_id = ?')
+        .bind(i, pid, user.id)
+        .run();
+    }
+
+    const rowsRes = await env.DB.prepare(
+      'SELECT * FROM products WHERE user_id = ? ORDER BY position ASC, created_at ASC'
+    )
+      .bind(user.id)
+      .all<ProductRow>();
+
+    return jsonResponse({
+      products: rowsRes.results.map((p) => ({
+        id: p.id,
+        user_id: p.user_id,
+        username: p.username,
+        title: p.title,
+        description: p.description,
+        price_kobo: Number(p.price_kobo),
+        product_type: p.product_type as ProductType,
+        cover_url: p.cover_url,
+        preview_url: p.preview_url || '',
+        external_url: p.external_url,
+        is_active: Boolean(p.is_active),
+        position: Number(p.position ?? 0),
+        sales_count: Number(p.sales_count || 0),
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+      })),
+    });
   }
 
   const productMatch = path.match(/^\/api\/products\/([^/]+)$/);
@@ -2707,7 +3280,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
     // CRITICAL: NEVER return external_url on public profile endpoint!
     // Enforce Free limits: max 5 links, max 3 oldest active products, 2 ugly free themes, max 1 music embed, watermark visible
     const productsRes = await env.DB.prepare(
-      'SELECT id, title, description, price_kobo, product_type, cover_url, preview_url, external_url, sales_count, created_at FROM products WHERE user_id = ? AND is_active = 1 ORDER BY created_at ASC'
+      'SELECT id, title, description, price_kobo, product_type, cover_url, preview_url, external_url, sales_count, position, created_at FROM products WHERE user_id = ? AND is_active = 1 ORDER BY position ASC, created_at ASC'
     )
       .bind(user.id)
       .all<{
@@ -2720,6 +3293,7 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         preview_url: string;
         external_url: string;
         sales_count: number;
+        position: number;
         created_at: string;
       }>();
 
@@ -2745,6 +3319,8 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         pro_expires_at: activePro ? user.pro_expires_at : null,
         verified_tick: activePro,
         show_watermark: !activePro,
+        tips_enabled: Number(user.tips_enabled ?? 1) === 1,
+        min_tip_ngn: Math.max(100, Number(user.min_tip_ngn ?? 100)),
       },
       links: visibleLinks,
       products: visibleProducts.map((p) => ({
@@ -2763,6 +3339,12 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
   // Public Link Click tracking
   if (method === 'POST' && path === '/api/public/click') {
+    const clickIpHash = await hashIp(extractClientIp(req));
+    const clickLimit = await checkRateLimit(env.DB, `click:${clickIpHash || 'anon'}`, 60, 60);
+    if (!clickLimit.allowed) {
+      return jsonResponse({ error: 'Too many requests. Please slow down.' }, 429);
+    }
+
     const body = await parseJsonBody<{ linkId?: string; username?: string }>(req);
     if (!body?.linkId) return jsonResponse({ error: 'linkId required' }, 400);
 
@@ -3379,6 +3961,15 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
   // Admin Login
   if (method === 'POST' && path === '/api/admin/login') {
+    const adminIpHash = await hashIp(extractClientIp(req));
+    const adminLimit = await checkRateLimit(env.DB, `admin_login:${adminIpHash || 'anon'}`, 8, 900);
+    if (!adminLimit.allowed) {
+      return jsonResponse(
+        { error: 'Too many admin login attempts. Please wait 15 minutes and try again.' },
+        429
+      );
+    }
+
     const adminEmail = (env.OWNER_EMAIL || env.ADMIN_EMAIL || '').trim().toLowerCase();
     const adminPassword = env.ADMIN_PASSWORD || '';
     if (!adminEmail || !adminPassword) {
@@ -3708,14 +4299,739 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
     const blockMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/toggle-block$/);
     if (method === 'POST' && blockMatch) {
-      const userId = blockMatch[1];
-      const user = await env.DB.prepare('SELECT id, is_blocked FROM users WHERE id = ?')
+      const userId = decodeURIComponent(blockMatch[1]);
+      const user = await env.DB.prepare('SELECT id, username, is_blocked FROM users WHERE id = ?')
         .bind(userId)
-        .first<{ id: string; is_blocked: number }>();
+        .first<{ id: string; username: string; is_blocked: number }>();
       if (!user) return jsonResponse({ error: 'User not found' }, 404);
       const nextBlocked = user.is_blocked === 1 ? 0 : 1;
       await env.DB.prepare('UPDATE users SET is_blocked = ? WHERE id = ?').bind(nextBlocked, userId).run();
+      await logAdminAction(env.DB, {
+        action: nextBlocked === 1 ? 'block_user' : 'unblock_user',
+        targetType: 'user',
+        targetId: user.id,
+        targetLabel: `@${user.username}`,
+        details: { is_blocked: Boolean(nextBlocked) },
+      });
       return jsonResponse({ is_blocked: Boolean(nextBlocked) });
+    }
+
+    // Admin Full User Details (NEVER queries or returns product external_url or raw hashes)
+    const userDetailsMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/details$/);
+    if (method === 'GET' && userDetailsMatch) {
+      const userId = decodeURIComponent(userDetailsMatch[1]);
+      const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first<UserRow>();
+      if (!target) return jsonResponse({ error: 'User not found' }, 404);
+
+      const [linksRes, productsRes, tipAgg, saleAgg, payoutsRes, eventsAgg] = await Promise.all([
+        env.DB.prepare(
+          `SELECT id, title, url, platform, is_active, position, clicks, created_at
+           FROM links WHERE user_id = ? ORDER BY position ASC, created_at DESC`
+        )
+          .bind(userId)
+          .all<{
+            id: string;
+            title: string;
+            url: string;
+            platform: string;
+            is_active: number;
+            position: number;
+            clicks: number;
+            created_at: string;
+          }>(),
+        // CRITICAL PRIVACY: Never select external_url in admin moderation routes!
+        env.DB.prepare(
+          `SELECT id, title, description, price_kobo, product_type, cover_url, preview_url, is_active, sales_count, created_at, updated_at
+           FROM products WHERE user_id = ? ORDER BY created_at DESC`
+        )
+          .bind(userId)
+          .all<{
+            id: string;
+            title: string;
+            description: string;
+            price_kobo: number;
+            product_type: string;
+            cover_url: string;
+            preview_url: string;
+            is_active: number;
+            sales_count: number;
+            created_at: string;
+            updated_at: string;
+          }>(),
+        env.DB.prepare(
+          'SELECT COUNT(*) as cnt, COALESCE(SUM(net_kobo), 0) as total_net FROM tips WHERE to_user_id = ?'
+        )
+          .bind(userId)
+          .first<{ cnt: number; total_net: number }>(),
+        env.DB.prepare(
+          'SELECT COUNT(*) as cnt, COALESCE(SUM(net_kobo), 0) as total_net FROM product_sales WHERE seller_id = ?'
+        )
+          .bind(userId)
+          .first<{ cnt: number; total_net: number }>(),
+        env.DB.prepare(
+          `SELECT id, bank_code, bank_name, account_number, account_name, amount_kobo, paid_at
+           FROM payouts WHERE user_id = ? ORDER BY paid_at DESC LIMIT 50`
+        )
+          .bind(userId)
+          .all<{
+            id: string;
+            bank_code: string;
+            bank_name: string;
+            account_number: string;
+            account_name: string;
+            amount_kobo: number;
+            paid_at: string;
+          }>(),
+        env.DB.prepare('SELECT COUNT(*) as cnt FROM abuse_events WHERE user_id = ?')
+          .bind(userId)
+          .first<{ cnt: number }>(),
+      ]);
+
+      const safe = sanitizeUser(target);
+      const abuseReasons = parseAbuseReasons(target.abuse_reasons);
+
+      return jsonResponse({
+        user: {
+          ...safe,
+          abuse_reasons: abuseReasons,
+        },
+        links: (linksRes.results || []).map((l) => ({
+          ...l,
+          is_active: Boolean(l.is_active),
+          clicks: Number(l.clicks || 0),
+        })),
+        products: (productsRes.results || []).map((p) => ({
+          id: p.id,
+          title: p.title,
+          description: p.description,
+          price_kobo: Number(p.price_kobo || 0),
+          product_type: p.product_type,
+          cover_url: p.cover_url,
+          preview_url: p.preview_url,
+          is_active: Boolean(p.is_active),
+          sales_count: Number(p.sales_count || 0),
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        })),
+        stats: {
+          tipsCount: Number(tipAgg?.cnt || 0),
+          tipEarningsKobo: Number(tipAgg?.total_net || 0),
+          salesCount: Number(saleAgg?.cnt || 0),
+          storeEarningsKobo: Number(saleAgg?.total_net || 0),
+        },
+        payouts: payoutsRes.results || [],
+        antiAbuse: {
+          email_verified: safe.email_verified,
+          abuse_score: safe.abuse_score,
+          account_status: safe.account_status,
+          abuse_reasons: abuseReasons,
+          eventsCount: Number(eventsAgg?.cnt || 0),
+        },
+      });
+    }
+
+    // Admin Grant Pro (1-365 days; extends from current expiry if active, or now if expired/free)
+    const grantProMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/grant-pro$/);
+    if (method === 'POST' && grantProMatch) {
+      const userId = decodeURIComponent(grantProMatch[1]);
+      const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first<UserRow>();
+      if (!target) return jsonResponse({ error: 'User not found' }, 404);
+
+      const body = await parseJsonBody<{ days?: number }>(req);
+      const rawDays = Number(body?.days);
+      const days = Math.round(rawDays);
+      if (!Number.isFinite(rawDays) || days < 1 || days > 365) {
+        return jsonResponse({ error: 'Days must be a whole number between 1 and 365.' }, 400);
+      }
+
+      const nowMs = Date.now();
+      const currentlyActive = isProActive(target.is_pro, target.pro_expires_at);
+      const existingExpiryMs = target.pro_expires_at ? Date.parse(target.pro_expires_at) : NaN;
+      const baseMs =
+        currentlyActive && Number.isFinite(existingExpiryMs) && existingExpiryMs > nowMs
+          ? existingExpiryMs
+          : nowMs;
+      const nextExpiresAt = new Date(baseMs + days * 24 * 60 * 60 * 1000).toISOString();
+
+      await env.DB.prepare('UPDATE users SET is_pro = 1, pro_expires_at = ? WHERE id = ?')
+        .bind(nextExpiresAt, userId)
+        .run();
+
+      await createUserNotification(env.DB, {
+        userId,
+        kind: 'pro',
+        title: `Pro granted (+${days} ${days === 1 ? 'day' : 'days'})`,
+        message: `Admin activated TAP9JA Pro on your account until ${new Date(nextExpiresAt).toLocaleDateString('en-NG')}.`,
+      });
+
+      await logAdminAction(env.DB, {
+        action: 'grant_pro',
+        targetType: 'user',
+        targetId: userId,
+        targetLabel: `@${target.username}`,
+        details: { days, extendedFromActive: currentlyActive, pro_expires_at: nextExpiresAt },
+      });
+
+      return jsonResponse({
+        is_pro: true,
+        pro_expires_at: nextExpiresAt,
+        days,
+      });
+    }
+
+    // Admin Revoke Pro
+    const revokeProMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/revoke-pro$/);
+    if (method === 'POST' && revokeProMatch) {
+      const userId = decodeURIComponent(revokeProMatch[1]);
+      const target = await env.DB.prepare('SELECT id, username FROM users WHERE id = ?')
+        .bind(userId)
+        .first<{ id: string; username: string }>();
+      if (!target) return jsonResponse({ error: 'User not found' }, 404);
+
+      await env.DB.prepare('UPDATE users SET is_pro = 0, pro_expires_at = NULL WHERE id = ?')
+        .bind(userId)
+        .run();
+
+      await logAdminAction(env.DB, {
+        action: 'revoke_pro',
+        targetType: 'user',
+        targetId: userId,
+        targetLabel: `@${target.username}`,
+      });
+
+      return jsonResponse({
+        is_pro: false,
+        pro_expires_at: null,
+      });
+    }
+
+    // Admin Moderate Link: Hide/Show Toggle
+    const toggleLinkMatch = path.match(/^\/api\/admin\/links\/([^/]+)\/toggle$/);
+    if (method === 'POST' && toggleLinkMatch) {
+      const linkId = decodeURIComponent(toggleLinkMatch[1]);
+      const linkRow = await env.DB.prepare('SELECT id, user_id, title, is_active FROM links WHERE id = ?')
+        .bind(linkId)
+        .first<{ id: string; user_id: string; title: string; is_active: number }>();
+      if (!linkRow) return jsonResponse({ error: 'Link not found' }, 404);
+
+      const nextActive = linkRow.is_active === 1 ? 0 : 1;
+      await env.DB.prepare('UPDATE links SET is_active = ? WHERE id = ?').bind(nextActive, linkId).run();
+      await logAdminAction(env.DB, {
+        action: nextActive === 1 ? 'show_link' : 'hide_link',
+        targetType: 'link',
+        targetId: linkRow.id,
+        targetLabel: linkRow.title,
+        details: { userId: linkRow.user_id, is_active: Boolean(nextActive) },
+      });
+
+      return jsonResponse({ id: linkRow.id, is_active: Boolean(nextActive) });
+    }
+
+    // Admin Moderate Link: Delete
+    const delLinkMatch = path.match(/^\/api\/admin\/links\/([^/]+)$/);
+    if (method === 'DELETE' && delLinkMatch) {
+      const linkId = decodeURIComponent(delLinkMatch[1]);
+      const linkRow = await env.DB.prepare('SELECT id, user_id, title FROM links WHERE id = ?')
+        .bind(linkId)
+        .first<{ id: string; user_id: string; title: string }>();
+      if (!linkRow) return jsonResponse({ error: 'Link not found' }, 404);
+
+      await env.DB.prepare('DELETE FROM link_clicks WHERE link_id = ?').bind(linkId).run();
+      await env.DB.prepare('DELETE FROM links WHERE id = ?').bind(linkId).run();
+      await logAdminAction(env.DB, {
+        action: 'delete_link',
+        targetType: 'link',
+        targetId: linkRow.id,
+        targetLabel: linkRow.title,
+        details: { userId: linkRow.user_id },
+      });
+
+      return jsonResponse({ deleted: true });
+    }
+
+    // Admin Moderate Product: Hide/Show Toggle (NEVER queries external_url)
+    const toggleProdMatch = path.match(/^\/api\/admin\/products\/([^/]+)\/toggle$/);
+    if (method === 'POST' && toggleProdMatch) {
+      const productId = decodeURIComponent(toggleProdMatch[1]);
+      const prodRow = await env.DB.prepare(
+        'SELECT id, user_id, username, title, is_active FROM products WHERE id = ?'
+      )
+        .bind(productId)
+        .first<{ id: string; user_id: string; username: string; title: string; is_active: number }>();
+      if (!prodRow) return jsonResponse({ error: 'Product not found' }, 404);
+
+      const nextActive = prodRow.is_active === 1 ? 0 : 1;
+      await env.DB.prepare('UPDATE products SET is_active = ?, updated_at = ? WHERE id = ?')
+        .bind(nextActive, new Date().toISOString(), productId)
+        .run();
+      await logAdminAction(env.DB, {
+        action: nextActive === 1 ? 'show_product' : 'hide_product',
+        targetType: 'product',
+        targetId: prodRow.id,
+        targetLabel: `${prodRow.title} (@${prodRow.username})`,
+        details: { userId: prodRow.user_id, is_active: Boolean(nextActive) },
+      });
+
+      return jsonResponse({ id: prodRow.id, is_active: Boolean(nextActive) });
+    }
+
+    // Admin Moderate Product: Delete (NEVER queries external_url)
+    const delProdMatch = path.match(/^\/api\/admin\/products\/([^/]+)$/);
+    if (method === 'DELETE' && delProdMatch) {
+      const productId = decodeURIComponent(delProdMatch[1]);
+      const prodRow = await env.DB.prepare(
+        'SELECT id, user_id, username, title FROM products WHERE id = ?'
+      )
+        .bind(productId)
+        .first<{ id: string; user_id: string; username: string; title: string }>();
+      if (!prodRow) return jsonResponse({ error: 'Product not found' }, 404);
+
+      await env.DB.prepare('DELETE FROM products WHERE id = ?').bind(productId).run();
+      await logAdminAction(env.DB, {
+        action: 'delete_product',
+        targetType: 'product',
+        targetId: prodRow.id,
+        targetLabel: `${prodRow.title} (@${prodRow.username})`,
+        details: { userId: prodRow.user_id },
+      });
+
+      return jsonResponse({ deleted: true });
+    }
+
+    // Admin Audit Logs (latest 200 entries)
+    if (method === 'GET' && path === '/api/admin/audit-logs') {
+      const logsRes = await env.DB.prepare(
+        `SELECT id, action, target_type, target_id, target_label, details_json, created_at
+         FROM admin_audit_logs
+         ORDER BY created_at DESC
+         LIMIT 200`
+      ).all<{
+        id: string;
+        action: string;
+        target_type: string;
+        target_id: string;
+        target_label: string;
+        details_json: string;
+        created_at: string;
+      }>();
+
+      return jsonResponse({ logs: logsRes.results || [] });
+    }
+
+    // Admin Support & Report Tickets Inbox
+    if (method === 'GET' && path === '/api/admin/support-tickets') {
+      const statusParam = url.searchParams.get('status') || '';
+      const typeParam = url.searchParams.get('type') || '';
+
+      const whereClauses: string[] = [];
+      const bindings: unknown[] = [];
+
+      if (statusParam === 'open' || statusParam === 'resolved') {
+        whereClauses.push('status = ?');
+        bindings.push(statusParam);
+      }
+      if (['support', 'report_profile', 'payout_help'].includes(typeParam)) {
+        whereClauses.push('ticket_type = ?');
+        bindings.push(typeParam);
+      }
+
+      const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+      const ticketsRes = await env.DB.prepare(
+        `SELECT id, ticket_type, name, email, target_username, subject, message, status, admin_note, created_at, resolved_at
+         FROM support_tickets
+         ${whereSql}
+         ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT 200`
+      )
+        .bind(...bindings)
+        .all<{
+          id: string;
+          ticket_type: 'support' | 'report_profile' | 'payout_help';
+          name: string;
+          email: string;
+          target_username: string;
+          subject: string;
+          message: string;
+          status: 'open' | 'resolved';
+          admin_note: string;
+          created_at: string;
+          resolved_at: string | null;
+        }>();
+
+      const openCountRow = await env.DB.prepare(
+        "SELECT COUNT(*) as total FROM support_tickets WHERE status = 'open'"
+      ).first<{ total: number }>();
+
+      return jsonResponse({
+        tickets: ticketsRes.results || [],
+        openCount: Number(openCountRow?.total ?? 0),
+      });
+    }
+
+    const supportTicketMatch = path.match(/^\/api\/admin\/support-tickets\/([^/]+)$/);
+    if (supportTicketMatch) {
+      const ticketId = supportTicketMatch[1];
+
+      if (method === 'PUT') {
+        const existing = await env.DB.prepare(
+          'SELECT id, ticket_type, subject, status, admin_note, resolved_at FROM support_tickets WHERE id = ?'
+        )
+          .bind(ticketId)
+          .first<{
+            id: string;
+            ticket_type: string;
+            subject: string;
+            status: 'open' | 'resolved';
+            admin_note: string;
+            resolved_at: string | null;
+          }>();
+        if (!existing) return jsonResponse({ error: 'Ticket not found.' }, 404);
+
+        const body = await parseJsonBody<{ status?: string; admin_note?: string }>(req);
+        if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+        let nextStatus: 'open' | 'resolved' = existing.status;
+        if (body.status !== undefined) {
+          if (body.status !== 'open' && body.status !== 'resolved') {
+            return jsonResponse({ error: 'Status must be open or resolved.' }, 400);
+          }
+          nextStatus = body.status;
+        }
+
+        const nextNote =
+          body.admin_note !== undefined
+            ? typeof body.admin_note === 'string'
+              ? body.admin_note.trim().slice(0, 1000)
+              : ''
+            : existing.admin_note;
+
+        const nextResolvedAt =
+          nextStatus === 'resolved'
+            ? existing.resolved_at || new Date().toISOString()
+            : null;
+
+        await env.DB.prepare(
+          'UPDATE support_tickets SET status = ?, admin_note = ?, resolved_at = ? WHERE id = ?'
+        )
+          .bind(nextStatus, nextNote, nextResolvedAt, ticketId)
+          .run();
+
+        await logAdminAction(env.DB, {
+          action: nextStatus === existing.status ? 'update_support_ticket_note' : nextStatus === 'resolved' ? 'resolve_support_ticket' : 'reopen_support_ticket',
+          targetType: 'support_ticket',
+          targetId: ticketId,
+          targetLabel: existing.subject.slice(0, 80),
+          details: { ticket_type: existing.ticket_type, status: nextStatus, note_length: nextNote.length },
+        });
+
+        const updated = await env.DB.prepare(
+          `SELECT id, ticket_type, name, email, target_username, subject, message, status, admin_note, created_at, resolved_at
+           FROM support_tickets WHERE id = ?`
+        )
+          .bind(ticketId)
+          .first();
+
+        return jsonResponse({ ticket: updated });
+      }
+
+      if (method === 'DELETE') {
+        const existing = await env.DB.prepare(
+          'SELECT id, ticket_type, subject FROM support_tickets WHERE id = ?'
+        )
+          .bind(ticketId)
+          .first<{ id: string; ticket_type: string; subject: string }>();
+        if (!existing) return jsonResponse({ error: 'Ticket not found.' }, 404);
+
+        await env.DB.prepare('DELETE FROM support_tickets WHERE id = ?').bind(ticketId).run();
+
+        await logAdminAction(env.DB, {
+          action: 'delete_support_ticket',
+          targetType: 'support_ticket',
+          targetId: ticketId,
+          targetLabel: existing.subject.slice(0, 80),
+          details: { ticket_type: existing.ticket_type },
+        });
+
+        return jsonResponse({ deleted: true });
+      }
+    }
+
+    // Admin CSV / JSON Export & Pagination (masked emails, NO external_url, NO password/device/IP hashes)
+    const exportMatch = path.match(/^\/api\/admin\/export\/(users|tips|sales|pro|supports|payouts)$/);
+    if (method === 'GET' && exportMatch) {
+      const exportType = exportMatch[1] as 'users' | 'tips' | 'sales' | 'pro' | 'supports' | 'payouts';
+      const format = (url.searchParams.get('format') || 'csv').toLowerCase();
+      const rawLimit = Number(url.searchParams.get('limit') || (format === 'json' ? 200 : 5000));
+      const rawOffset = Number(url.searchParams.get('offset') || 0);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.round(rawLimit)), 10000) : 5000;
+      const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.round(rawOffset)) : 0;
+      const dateStr = new Date().toISOString().slice(0, 10);
+
+      const toCsvResponse = (headers: string[], rows: Array<Array<{ v: unknown; num?: boolean }>>) => {
+        const csvLines = [
+          headers.map((h) => escapeCsvCell(h)).join(','),
+          ...rows.map((r) => r.map((cell) => escapeCsvCell(cell.v, Boolean(cell.num))).join(',')),
+        ];
+        return new Response(csvLines.join('\n'), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="tap9ja-${exportType}-${dateStr}.csv"`,
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      };
+
+      if (format === 'csv') {
+        await logAdminAction(env.DB, {
+          action: 'export_csv',
+          targetType: exportType,
+          targetLabel: `${exportType}.csv`,
+          details: { limit, offset },
+        });
+      }
+
+      if (exportType === 'users') {
+        const res = await env.DB.prepare(
+          'SELECT * FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?'
+        )
+          .bind(limit, offset)
+          .all<UserRow>();
+        const safeUsers = (res.results || []).map((row) => ({
+          ...sanitizeUser(row),
+          abuse_reasons: parseAbuseReasons(row.abuse_reasons),
+        }));
+        if (format === 'json') return jsonResponse({ rows: safeUsers });
+        return toCsvResponse(
+          [
+            'username',
+            'email',
+            'name',
+            'plan',
+            'pro_expires_at',
+            'email_verified',
+            'account_status',
+            'abuse_score',
+            'is_blocked',
+            'pending_ngn',
+            'total_earnings_ngn',
+            'total_views',
+            'created_at',
+          ],
+          safeUsers.map((u) => [
+            { v: u.username },
+            { v: u.email },
+            { v: u.name },
+            { v: u.is_pro ? 'Pro' : 'Free' },
+            { v: u.pro_expires_at || '' },
+            { v: u.email_verified ? 'Yes' : 'No' },
+            { v: u.account_status },
+            { v: u.abuse_score, num: true },
+            { v: u.is_blocked ? 'Yes' : 'No' },
+            { v: (Number(u.pending_balance_kobo || 0) / 100).toFixed(2), num: true },
+            { v: (Number(u.total_earnings_kobo || 0) / 100).toFixed(2), num: true },
+            { v: Number(u.total_views || 0), num: true },
+            { v: u.created_at },
+          ])
+        );
+      }
+
+      if (exportType === 'tips') {
+        const res = await env.DB.prepare(
+          `SELECT id, to_username, from_name, from_email, message, amount_kobo, commission_kobo, net_kobo, paystack_reference, created_at
+           FROM tips ORDER BY created_at DESC LIMIT ? OFFSET ?`
+        )
+          .bind(limit, offset)
+          .all<{
+            id: string;
+            to_username: string;
+            from_name: string;
+            from_email: string;
+            message: string;
+            amount_kobo: number;
+            commission_kobo: number;
+            net_kobo: number;
+            paystack_reference: string;
+            created_at: string;
+          }>();
+        const rows = (res.results || []).map((t) => ({
+          id: t.id,
+          to_username: t.to_username,
+          from_name: t.from_name,
+          from_email_masked: t.from_email ? maskEmail(t.from_email) : '',
+          message: t.message,
+          amount_kobo: Number(t.amount_kobo || 0),
+          commission_kobo: Number(t.commission_kobo || 0),
+          net_kobo: Number(t.net_kobo || 0),
+          paystack_reference: t.paystack_reference,
+          created_at: t.created_at,
+        }));
+        if (format === 'json') return jsonResponse({ rows });
+        return toCsvResponse(
+          ['from_name', 'from_email_masked', 'to_username', 'amount_ngn', 'commission_ngn', 'net_ngn', 'reference', 'created_at'],
+          rows.map((t) => [
+            { v: t.from_name },
+            { v: t.from_email_masked },
+            { v: t.to_username },
+            { v: (t.amount_kobo / 100).toFixed(2), num: true },
+            { v: (t.commission_kobo / 100).toFixed(2), num: true },
+            { v: (t.net_kobo / 100).toFixed(2), num: true },
+            { v: t.paystack_reference },
+            { v: t.created_at },
+          ])
+        );
+      }
+
+      if (exportType === 'sales') {
+        // CRITICAL PRIVACY: Never query external_url and always mask buyer_email!
+        const res = await env.DB.prepare(
+          `SELECT id, product_id, product_title, product_type, seller_username, buyer_email,
+                  amount_kobo, commission_kobo, net_kobo, paystack_reference, created_at
+           FROM product_sales ORDER BY created_at DESC LIMIT ? OFFSET ?`
+        )
+          .bind(limit, offset)
+          .all<{
+            id: string;
+            product_id: string;
+            product_title: string;
+            product_type: string;
+            seller_username: string;
+            buyer_email: string;
+            amount_kobo: number;
+            commission_kobo: number;
+            net_kobo: number;
+            paystack_reference: string;
+            created_at: string;
+          }>();
+        const rows = (res.results || []).map((s) => ({
+          id: s.id,
+          product_id: s.product_id,
+          product_title: s.product_title,
+          product_type: s.product_type,
+          seller_username: s.seller_username,
+          buyer_email_masked: maskEmail(s.buyer_email),
+          amount_kobo: Number(s.amount_kobo || 0),
+          commission_kobo: Number(s.commission_kobo || 0),
+          net_kobo: Number(s.net_kobo || 0),
+          paystack_reference: s.paystack_reference,
+          created_at: s.created_at,
+        }));
+        if (format === 'json') return jsonResponse({ rows });
+        return toCsvResponse(
+          ['product_title', 'product_type', 'seller_username', 'buyer_email_masked', 'amount_ngn', 'commission_ngn', 'net_ngn', 'reference', 'created_at'],
+          rows.map((s) => [
+            { v: s.product_title },
+            { v: s.product_type },
+            { v: s.seller_username },
+            { v: s.buyer_email_masked },
+            { v: (s.amount_kobo / 100).toFixed(2), num: true },
+            { v: (s.commission_kobo / 100).toFixed(2), num: true },
+            { v: (s.net_kobo / 100).toFixed(2), num: true },
+            { v: s.paystack_reference },
+            { v: s.created_at },
+          ])
+        );
+      }
+
+      if (exportType === 'pro') {
+        const res = await env.DB.prepare(
+          'SELECT id, user_id, username, amount_kobo, paystack_reference, expires_at, created_at FROM pro_payments ORDER BY created_at DESC LIMIT ? OFFSET ?'
+        )
+          .bind(limit, offset)
+          .all<{
+            id: string;
+            user_id: string;
+            username: string;
+            amount_kobo: number;
+            paystack_reference: string;
+            expires_at: string;
+            created_at: string;
+          }>();
+        const rows = res.results || [];
+        if (format === 'json') return jsonResponse({ rows });
+        return toCsvResponse(
+          ['username', 'amount_ngn', 'reference', 'paid_at', 'expires_at'],
+          rows.map((p) => [
+            { v: p.username },
+            { v: (Number(p.amount_kobo || 0) / 100).toFixed(2), num: true },
+            { v: p.paystack_reference },
+            { v: p.created_at },
+            { v: p.expires_at },
+          ])
+        );
+      }
+
+      if (exportType === 'supports') {
+        const res = await env.DB.prepare(
+          `SELECT id, supporter_name, supporter_email, source_username, amount_kobo, paystack_reference, receipt_sent, created_at
+           FROM platform_supports ORDER BY created_at DESC LIMIT ? OFFSET ?`
+        )
+          .bind(limit, offset)
+          .all<{
+            id: string;
+            supporter_name: string;
+            supporter_email: string;
+            source_username: string;
+            amount_kobo: number;
+            paystack_reference: string;
+            receipt_sent: number;
+            created_at: string;
+          }>();
+        const rows = (res.results || []).map((s) => ({
+          id: s.id,
+          supporter_name: s.supporter_name,
+          supporter_email_masked: maskEmail(s.supporter_email),
+          source_username: s.source_username,
+          amount_kobo: Number(s.amount_kobo || 0),
+          paystack_reference: s.paystack_reference,
+          receipt_sent: Boolean(s.receipt_sent),
+          created_at: s.created_at,
+        }));
+        if (format === 'json') return jsonResponse({ rows });
+        return toCsvResponse(
+          ['supporter_name', 'supporter_email_masked', 'source_username', 'amount_ngn', 'receipt_sent', 'reference', 'created_at'],
+          rows.map((s) => [
+            { v: s.supporter_name },
+            { v: s.supporter_email_masked },
+            { v: s.source_username },
+            { v: (s.amount_kobo / 100).toFixed(2), num: true },
+            { v: s.receipt_sent ? 'Yes' : 'No' },
+            { v: s.paystack_reference },
+            { v: s.created_at },
+          ])
+        );
+      }
+
+      // exportType === 'payouts'
+      const res = await env.DB.prepare(
+        'SELECT id, username, bank_code, bank_name, account_number, account_name, amount_kobo, paid_at FROM payouts ORDER BY paid_at DESC LIMIT ? OFFSET ?'
+      )
+        .bind(limit, offset)
+        .all<{
+          id: string;
+          username: string;
+          bank_code: string;
+          bank_name: string;
+          account_number: string;
+          account_name: string;
+          amount_kobo: number;
+          paid_at: string;
+        }>();
+      const rows = res.results || [];
+      if (format === 'json') return jsonResponse({ rows });
+      return toCsvResponse(
+        ['username', 'bank_code', 'bank_name', 'account_number', 'account_name', 'amount_ngn', 'paid_at'],
+        rows.map((p) => [
+          { v: p.username },
+          { v: p.bank_code },
+          { v: p.bank_name },
+          { v: p.account_number },
+          { v: p.account_name },
+          { v: (Number(p.amount_kobo || 0) / 100).toFixed(2), num: true },
+          { v: p.paid_at },
+        ])
+      );
     }
 
     // Admin Inspect User Anti-Abuse Events (NEVER returns raw hashes or password hashes)
@@ -3804,6 +5120,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         .bind(generateId(), userId, -oldScore, nowIso)
         .run();
 
+      await logAdminAction(env.DB, {
+        action: 'reset_user_abuse',
+        targetType: 'user',
+        targetId: userId,
+        details: { previousScore: oldScore },
+      });
+
       return jsonResponse({
         abuse_score: 0,
         account_status: 'normal',
@@ -3848,9 +5171,13 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
 
     const delUserMatch = path.match(/^\/api\/admin\/users\/([^/]+)$/);
     if (method === 'DELETE' && delUserMatch) {
-      const userId = delUserMatch[1];
+      const userId = decodeURIComponent(delUserMatch[1]);
+      const existingUser = await env.DB.prepare('SELECT id, username FROM users WHERE id = ?')
+        .bind(userId)
+        .first<{ id: string; username: string }>();
       await env.DB.prepare('DELETE FROM links WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM products WHERE user_id = ?').bind(userId).run();
+      await env.DB.prepare('DELETE FROM notifications WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM page_views WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM link_clicks WHERE user_id = ?').bind(userId).run();
       await env.DB.prepare('DELETE FROM email_verifications WHERE user_id = ?').bind(userId).run();
@@ -3858,6 +5185,12 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       await env.DB.prepare('DELETE FROM abuse_events WHERE user_id = ?').bind(userId).run();
       // Keep device_tokens intact so persistent device tracking survives account deletion
       await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId).run();
+      await logAdminAction(env.DB, {
+        action: 'delete_user',
+        targetType: 'user',
+        targetId: userId,
+        targetLabel: existingUser ? `@${existingUser.username}` : userId,
+      });
       return jsonResponse({ deleted: true });
     }
 
@@ -3895,7 +5228,23 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
           .bind(u.id)
           .run();
 
+        await createUserNotification(env.DB, {
+          userId: u.id,
+          kind: 'payout',
+          title: `Payout paid: ₦${Math.round(Number(u.pending_balance_kobo) / 100).toLocaleString('en-NG')}`,
+          message: `Your balance was marked paid to ${u.bank_name || 'your bank account'}.`,
+        });
+
         processedCount += 1;
+      }
+
+      if (processedCount > 0) {
+        await logAdminAction(env.DB, {
+          action: 'mark_payouts_paid',
+          targetType: 'payout',
+          targetLabel: `${processedCount} creator(s)`,
+          details: { processedCount, paidAt },
+        });
       }
 
       return jsonResponse({ processedCount, paidAt });
@@ -3939,11 +5288,144 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
         .bind(adCode, nowIso)
         .run();
 
+      await logAdminAction(env.DB, {
+        action: 'update_ad_settings',
+        targetType: 'settings',
+        targetId: 'ads',
+        targetLabel: 'Ad Settings',
+        details: { adsEnabled, adCodeLength: adCode.length },
+      });
+
       return jsonResponse({
         adsEnabled,
         adCode,
         updatedAt: nowIso,
       });
+    }
+
+    // Admin Site Settings (Maintenance Mode, Registrations toggle, Support Email, Payout Schedule)
+    if (method === 'GET' && path === '/api/admin/site-settings') {
+      const settings = await loadSiteSettings();
+      return jsonResponse(settings);
+    }
+
+    if (method === 'PUT' && path === '/api/admin/site-settings') {
+      const body = await parseJsonBody<{
+        maintenanceMode?: boolean;
+        maintenanceMessage?: string;
+        registrationsEnabled?: boolean;
+        supportEmail?: string;
+        payoutScheduleText?: string;
+      }>(req);
+      if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+      const maintenanceMode = Boolean(body.maintenanceMode);
+      const registrationsEnabled = body.registrationsEnabled === undefined ? true : Boolean(body.registrationsEnabled);
+      const maintenanceMessage =
+        typeof body.maintenanceMessage === 'string'
+          ? body.maintenanceMessage.trim()
+          : 'TAP9JA is undergoing brief scheduled maintenance. Please check back shortly.';
+      if (maintenanceMessage.length > 400) {
+        return jsonResponse({ error: 'Maintenance message must be 400 characters or fewer.' }, 400);
+      }
+
+      const supportEmail = typeof body.supportEmail === 'string' ? body.supportEmail.trim().toLowerCase() : '';
+      if (supportEmail && (supportEmail.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(supportEmail))) {
+        return jsonResponse({ error: 'Please enter a valid support email address (or leave it empty).' }, 400);
+      }
+
+      const payoutScheduleText =
+        typeof body.payoutScheduleText === 'string'
+          ? body.payoutScheduleText.trim()
+          : 'Payouts are processed every Friday to your Nigerian bank account.';
+      if (payoutScheduleText.length > 240) {
+        return jsonResponse({ error: 'Payout schedule text must be 240 characters or fewer.' }, 400);
+      }
+
+      const nowIso = new Date().toISOString();
+      const entries: Array<[string, string]> = [
+        ['maintenance_mode', maintenanceMode ? '1' : '0'],
+        ['maintenance_message', maintenanceMessage],
+        ['registrations_enabled', registrationsEnabled ? '1' : '0'],
+        ['support_email', supportEmail],
+        ['payout_schedule_text', payoutScheduleText],
+      ];
+      for (const [key, val] of entries) {
+        await env.DB.prepare(
+          `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+          .bind(key, val, nowIso)
+          .run();
+      }
+
+      await logAdminAction(env.DB, {
+        action: 'update_site_settings',
+        targetType: 'settings',
+        targetId: 'site',
+        targetLabel: 'Site Settings',
+        details: {
+          maintenanceMode,
+          registrationsEnabled,
+          hasSupportEmail: Boolean(supportEmail),
+          payoutTextLength: payoutScheduleText.length,
+        },
+      });
+
+      return jsonResponse({
+        maintenanceMode,
+        maintenanceMessage,
+        registrationsEnabled,
+        supportEmail,
+        payoutScheduleText,
+        updatedAt: nowIso,
+      });
+    }
+
+    // Admin Broadcast Announcement Editor (displayed on creator dashboards)
+    if (method === 'PUT' && path === '/api/admin/announcement') {
+      const body = await parseJsonBody<{ enabled?: boolean; message?: string; tone?: string }>(req);
+      if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+
+      const enabled = Boolean(body.enabled);
+      const message = typeof body.message === 'string' ? body.message.trim() : '';
+      if (message.length > 400) {
+        return jsonResponse({ error: 'Announcement message must be 400 characters or fewer.' }, 400);
+      }
+      const tone: 'info' | 'success' | 'warning' =
+        body.tone === 'success' || body.tone === 'warning' ? body.tone : 'info';
+      const nowIso = new Date().toISOString();
+
+      await env.DB.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('announcement_enabled', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+        .bind(enabled ? '1' : '0', nowIso)
+        .run();
+
+      await env.DB.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('announcement_message', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+        .bind(message, nowIso)
+        .run();
+
+      await env.DB.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('announcement_tone', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+        .bind(tone, nowIso)
+        .run();
+
+      await logAdminAction(env.DB, {
+        action: 'update_announcement',
+        targetType: 'settings',
+        targetId: 'announcement',
+        targetLabel: 'Creator Announcement',
+        details: { enabled, tone, length: message.length },
+      });
+
+      return jsonResponse({ enabled, message, tone, updatedAt: nowIso });
     }
 
     // Admin Product Promo Settings (Master ON/OFF switch + delay)
@@ -3970,6 +5452,14 @@ export async function handleApiRequest(req: Request, env: EnvBindings): Promise<
       )
         .bind(String(cooldownSeconds), nowIso)
         .run();
+
+      await logAdminAction(env.DB, {
+        action: 'update_promo_settings',
+        targetType: 'settings',
+        targetId: 'promo',
+        targetLabel: 'Product Promo Settings',
+        details: { enabled, cooldownSeconds },
+      });
 
       return jsonResponse({
         enabled,

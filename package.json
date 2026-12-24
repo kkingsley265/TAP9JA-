@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/anti-abuse.test.ts && tsx tests/error-tracking.test.ts"
+    "test": "tsx tests/anti-abuse.test.ts && tsx tests/error-tracking.test.ts && tsx tests/admin-power.test.ts && tsx tests/account-security.test.ts && tsx tests/support-tickets.test.ts && tsx tests/site-controls.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

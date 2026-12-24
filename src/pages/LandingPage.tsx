@@ -577,6 +577,15 @@ export default function LandingPage() {
             <Link to="/u/khalidbeats" className="hover:text-slate-900">
               Live Demo
             </Link>
+            <Link to="/terms" className="hover:text-slate-900">
+              Terms
+            </Link>
+            <Link to="/privacy" className="hover:text-slate-900">
+              Privacy
+            </Link>
+            <Link to="/contact" className="hover:text-slate-900">
+              Contact
+            </Link>
             <span>© {new Date().getFullYear()} TAP9JA.com</span>
           </div>
         </div>

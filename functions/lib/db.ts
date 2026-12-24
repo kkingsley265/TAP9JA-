@@ -227,6 +227,46 @@ const SCHEMA_STATEMENTS = [
     resolved_at TEXT DEFAULT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_error_logs_status_created ON error_logs (status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS admin_audit_logs (
+    id TEXT PRIMARY KEY,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL DEFAULT '',
+    target_label TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs (created_at)`,
+  `CREATE TABLE IF NOT EXISTS rate_limits (
+    bucket_key TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    window_start TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications (user_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS support_tickets (
+    id TEXT PRIMARY KEY,
+    ticket_type TEXT NOT NULL DEFAULT 'support',
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    target_username TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    admin_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT DEFAULT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_support_tickets_status_created ON support_tickets (status, created_at)`,
 ];
 
 const initializedDbs = new WeakSet<D1DatabaseLike>();
@@ -255,6 +295,8 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
       ['device_token_hash', "ALTER TABLE users ADD COLUMN device_token_hash TEXT NOT NULL DEFAULT ''"],
       ['last_login_at', 'ALTER TABLE users ADD COLUMN last_login_at TEXT DEFAULT NULL'],
       ['last_login_device_hash', "ALTER TABLE users ADD COLUMN last_login_device_hash TEXT NOT NULL DEFAULT ''"],
+      ['tips_enabled', 'ALTER TABLE users ADD COLUMN tips_enabled INTEGER NOT NULL DEFAULT 1'],
+      ['min_tip_ngn', 'ALTER TABLE users ADD COLUMN min_tip_ngn INTEGER NOT NULL DEFAULT 100'],
     ];
     for (const [colName, alterSql] of userMigrations) {
       if (!existingUserColNames.has(colName)) {
@@ -266,9 +308,12 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
     await db.prepare('CREATE INDEX IF NOT EXISTS idx_users_device_token ON users (device_token_hash)').run();
 
     const productCols = await db.prepare('PRAGMA table_info(products)').all<{ name: string }>();
-    const hasPreviewUrlCol = productCols.results.some((c) => c.name === 'preview_url');
-    if (!hasPreviewUrlCol) {
+    const existingProductColNames = new Set(productCols.results.map((c) => c.name));
+    if (!existingProductColNames.has('preview_url')) {
       await db.prepare("ALTER TABLE products ADD COLUMN preview_url TEXT NOT NULL DEFAULT ''").run();
+    }
+    if (!existingProductColNames.has('position')) {
+      await db.prepare('ALTER TABLE products ADD COLUMN position INTEGER NOT NULL DEFAULT 0').run();
     }
     await seedShowcaseCreatorsIfEmpty(db);
     initializedDbs.add(db);

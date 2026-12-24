@@ -5,12 +5,15 @@ import {
   CreditCard,
   Crown,
   Download,
+  Eye,
+  LifeBuoy,
   Loader2,
   LogOut,
   Megaphone,
   MousePointerClick,
   Palette,
   Search,
+  Settings,
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
@@ -20,9 +23,13 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
+import { AdminAuditLogPanel } from '../components/AdminAuditLogPanel';
 import { AdminHealthErrorsPanel } from '../components/AdminHealthErrorsPanel';
 import { AdminPromoManager } from '../components/AdminPromoManager';
+import { AdminSiteSettingsPanel } from '../components/AdminSiteSettingsPanel';
+import { AdminSupportTicketsPanel } from '../components/AdminSupportTicketsPanel';
 import { AdminUserAbuseModal } from '../components/AdminUserAbuseModal';
+import { AdminUserDetailsDrawer } from '../components/AdminUserDetailsDrawer';
 import { BrandMark } from '../components/BrandMark';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { PasswordInput } from '../components/PasswordInput';
@@ -32,12 +39,13 @@ import {
   setAdminToken,
   type AdminHealthPayload,
   type AdminPromoOverview,
+  type SiteAnnouncement,
   type UserProfile,
 } from '../lib/api';
 import { usePageResumeRefresh } from '../lib/usePageResumeRefresh';
 import { formatNairaFromKobo, PRODUCT_TYPES, THEMES, type ProductType, type ThemeId } from '../shared/platforms';
 
-type AdminTab = 'stats' | 'users' | 'products' | 'tips' | 'payouts' | 'pro' | 'ads' | 'promo' | 'health';
+type AdminTab = 'stats' | 'users' | 'products' | 'tips' | 'payouts' | 'pro' | 'ads' | 'promo' | 'support' | 'settings' | 'health';
 
 interface AdminOverview {
   stats: {
@@ -135,12 +143,22 @@ export default function AdminPage() {
   const [userSearch, setUserSearch] = useState('');
   const [userFilter, setUserFilter] = useState<'all' | 'free' | 'pro' | 'blocked' | 'flagged' | 'unverified'>('all');
   const [inspectUserId, setInspectUserId] = useState<string | null>(null);
+  const [detailsUserId, setDetailsUserId] = useState<string | null>(null);
   const [tipSearch, setTipSearch] = useState('');
   const [tipDateFilter, setTipDateFilter] = useState('');
   const [tipMinNgn, setTipMinNgn] = useState('');
   const [selectedPayoutIds, setSelectedPayoutIds] = useState<string[]>([]);
   const [markingPaid, setMarkingPaid] = useState(false);
   const [payoutHistorySearch, setPayoutHistorySearch] = useState('');
+  const [salesSearch, setSalesSearch] = useState('');
+  const [proSearch, setProSearch] = useState('');
+  const [supportsSearch, setSupportsSearch] = useState('');
+  const [exportingType, setExportingType] = useState<string | null>(null);
+  const [usersLimit, setUsersLimit] = useState(25);
+  const [tipsLimit, setTipsLimit] = useState(25);
+  const [salesLimit, setSalesLimit] = useState(25);
+  const [proLimit, setProLimit] = useState(25);
+  const [supportsLimit, setSupportsLimit] = useState(25);
   const [pendingDeleteUser, setPendingDeleteUser] = useState<{ id: string; username: string } | null>(null);
   const [deletingUser, setDeletingUser] = useState(false);
 
@@ -155,6 +173,14 @@ export default function AdminPage() {
 
   // Admin System Health & Error Tracking badge count
   const [openErrorsCount, setOpenErrorsCount] = useState(0);
+  const [openTicketsCount, setOpenTicketsCount] = useState(0);
+
+  // Admin Broadcast Announcement state
+  const [annEnabled, setAnnEnabled] = useState(false);
+  const [annMessage, setAnnMessage] = useState('');
+  const [annTone, setAnnTone] = useState<'info' | 'success' | 'warning'>('info');
+  const [annUpdatedAt, setAnnUpdatedAt] = useState<string | null>(null);
+  const [savingAnnouncement, setSavingAnnouncement] = useState(false);
 
   const lastLoadedAtRef = useRef<number>(0);
 
@@ -163,13 +189,15 @@ export default function AdminPage() {
     if (!getAdminToken()) return;
     if (!silent) setLoading(true);
     try {
-      const [res, adRes, promoRes, healthRes] = await Promise.all([
+      const [res, adRes, promoRes, healthRes, annRes, ticketRes] = await Promise.all([
         apiFetch<AdminOverview>('/api/admin/overview', { authMode: 'admin' }),
         apiFetch<{ adsEnabled: boolean; adCode: string; updatedAt: string | null }>('/api/admin/ad-settings', {
           authMode: 'admin',
         }),
         apiFetch<AdminPromoOverview>('/api/admin/promo-products', { authMode: 'admin' }),
         apiFetch<AdminHealthPayload>('/api/admin/health', { authMode: 'admin' }).catch(() => null),
+        apiFetch<SiteAnnouncement>('/api/announcement', { authMode: 'none' }).catch(() => null),
+        apiFetch<{ openCount: number }>('/api/admin/support-tickets?status=open', { authMode: 'admin' }).catch(() => null),
       ]);
       lastLoadedAtRef.current = Date.now();
       setData(res);
@@ -179,6 +207,15 @@ export default function AdminPage() {
       setPromoData(promoRes);
       if (healthRes) {
         setOpenErrorsCount(healthRes.openErrorsCount ?? 0);
+      }
+      if (annRes) {
+        setAnnEnabled(Boolean(annRes.enabled));
+        setAnnMessage(annRes.message || '');
+        setAnnTone(annRes.tone || 'info');
+        setAnnUpdatedAt(annRes.updatedAt || null);
+      }
+      if (ticketRes) {
+        setOpenTicketsCount(ticketRes.openCount ?? 0);
       }
     } catch (err) {
       const status = (err as Error & { status?: number })?.status;
@@ -307,6 +344,36 @@ export default function AdminPage() {
     }
   };
 
+  const handleSaveAnnouncement = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingAnnouncement(true);
+    setMessage('');
+    try {
+      const res = await apiFetch<SiteAnnouncement>('/api/admin/announcement', {
+        method: 'PUT',
+        authMode: 'admin',
+        body: JSON.stringify({
+          enabled: annEnabled,
+          message: annMessage.trim(),
+          tone: annTone,
+        }),
+      });
+      setAnnEnabled(res.enabled);
+      setAnnMessage(res.message);
+      setAnnTone(res.tone);
+      setAnnUpdatedAt(res.updatedAt);
+      setMessage(
+        res.enabled && res.message
+          ? 'Creator broadcast announcement published and visible on creator dashboards.'
+          : 'Creator broadcast announcement saved (currently hidden).'
+      );
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Failed to save announcement.');
+    } finally {
+      setSavingAnnouncement(false);
+    }
+  };
+
   const sortedPayoutQueue = useMemo(() => {
     if (!data) return [];
     return [...data.payoutQueue].sort((a, b) => {
@@ -383,6 +450,37 @@ export default function AdminPage() {
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadAdminCsv = async (
+    type: 'users' | 'tips' | 'sales' | 'pro' | 'supports' | 'payouts'
+  ) => {
+    const adminJwt = getAdminToken();
+    if (!adminJwt) return;
+    setExportingType(type);
+    try {
+      const res = await fetch(`/api/admin/export/${type}`, {
+        headers: {
+          Authorization: `Bearer ${adminJwt}`,
+        },
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(errText || `Export failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `tap9ja-${type}-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setMessage((err as Error)?.message || `Failed to export ${type} CSV.`);
+    } finally {
+      setExportingType(null);
+    }
+  };
+
   const userFilterCounts = useMemo(() => {
     const users = data?.users || [];
     return {
@@ -427,6 +525,43 @@ export default function AdminPage() {
       return true;
     });
   }, [data, tipSearch, tipDateFilter, tipMinNgn]);
+
+  const filteredSupports = useMemo(() => {
+    const rows = data?.platformSupports || [];
+    const q = supportsSearch.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter(
+      (s) =>
+        (s.supporter_name || '').toLowerCase().includes(q) ||
+        (s.supporter_email_masked || '').toLowerCase().includes(q) ||
+        (s.source_username || '').toLowerCase().includes(q) ||
+        (s.paystack_reference || '').toLowerCase().includes(q)
+    );
+  }, [data, supportsSearch]);
+
+  const filteredSales = useMemo(() => {
+    const rows = data?.recentProductSales || [];
+    const q = salesSearch.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter(
+      (s) =>
+        (s.product_title || '').toLowerCase().includes(q) ||
+        (s.seller_username || '').toLowerCase().includes(q) ||
+        (s.buyer_email_masked || '').toLowerCase().includes(q) ||
+        (s.paystack_reference || '').toLowerCase().includes(q)
+    );
+  }, [data, salesSearch]);
+
+  const filteredProPayments = useMemo(() => {
+    const rows = data?.proPayments || [];
+    const q = proSearch.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter(
+      (p) =>
+        (p.username || '').toLowerCase().includes(q) ||
+        (p.paystack_reference || '').toLowerCase().includes(q)
+    );
+  }, [data, proSearch]);
 
   if (!token) {
     return (
@@ -537,6 +672,17 @@ export default function AdminPage() {
               icon: MousePointerClick,
             },
             {
+              id: 'support' as AdminTab,
+              label: 'Support & Reports',
+              icon: LifeBuoy,
+              badge: openTicketsCount > 0 ? openTicketsCount : 0,
+            },
+            {
+              id: 'settings' as AdminTab,
+              label: 'Site Settings',
+              icon: Settings,
+            },
+            {
               id: 'health' as AdminTab,
               label: 'Health & Errors',
               icon: Activity,
@@ -619,16 +765,133 @@ export default function AdminPage() {
                   ))}
                 </div>
 
+                {/* Broadcast Announcement Editor for Creator Dashboards */}
+                <form
+                  onSubmit={handleSaveAnnouncement}
+                  className="rounded-3xl bg-white border border-slate-200 p-5 sm:p-6 space-y-4"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-base font-display font-bold text-slate-950 flex items-center gap-2">
+                        <Megaphone className="h-4 w-4 text-emerald-600" />
+                        Creator Broadcast Announcement
+                      </h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Show a live banner message at the top of every creator&apos;s dashboard.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={annEnabled}
+                      onClick={() => setAnnEnabled((prev) => !prev)}
+                      className={`h-10 px-4 rounded-2xl text-xs font-bold transition-colors shrink-0 cursor-pointer ${
+                        annEnabled
+                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                      }`}
+                    >
+                      {annEnabled ? 'Banner: ON' : 'Banner: OFF'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                    <div className="sm:col-span-9">
+                      <label htmlFor="admin-ann-msg" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Message (max 400 characters)
+                      </label>
+                      <textarea
+                        id="admin-ann-msg"
+                        rows={2}
+                        maxLength={400}
+                        value={annMessage}
+                        onChange={(e) => setAnnMessage(e.target.value)}
+                        placeholder="e.g. Friday payouts will be processed by 4:00 PM WAT. Make sure your bank details are up to date!"
+                        className="w-full rounded-2xl border border-slate-200 bg-slate-50 p-3 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/30 resize-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label htmlFor="admin-ann-tone" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Style
+                      </label>
+                      <select
+                        id="admin-ann-tone"
+                        value={annTone}
+                        onChange={(e) => setAnnTone(e.target.value as 'info' | 'success' | 'warning')}
+                        className="w-full h-11 px-3 rounded-2xl border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                      >
+                        <option value="info">Info (Slate / Blue)</option>
+                        <option value="success">Success (Emerald)</option>
+                        <option value="warning">Alert (Amber)</option>
+                      </select>
+                      <p className="text-[11px] text-slate-400 mt-1.5 font-mono-nums">{annMessage.length}/400</p>
+                    </div>
+                  </div>
+
+                  {annMessage.trim() && (
+                    <div
+                      className={`rounded-2xl border px-4 py-2.5 text-xs font-medium ${
+                        annTone === 'success'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : annTone === 'warning'
+                            ? 'bg-amber-50 border-amber-300 text-amber-950'
+                            : 'bg-sky-50 border-sky-200 text-sky-950'
+                      }`}
+                    >
+                      <span className="font-bold mr-1.5">Preview:</span>
+                      {annMessage.trim()}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      {annUpdatedAt ? `Last updated: ${new Date(annUpdatedAt).toLocaleString('en-NG')}` : 'Not saved yet'}
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={savingAnnouncement}
+                      className="h-10 px-5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-55 cursor-pointer"
+                    >
+                      {savingAnnouncement && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      Save Announcement
+                    </button>
+                  </div>
+                </form>
+
                 {/* TAP9JA Platform Support Donations (100% Admin) */}
                 <div className="rounded-3xl bg-white border border-slate-200 overflow-hidden">
-                  <div className="p-5 border-b border-slate-200 flex items-center justify-between">
+                  <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h2 className="text-base font-display font-bold text-slate-950">
-                        Support TAP9JA Contributions ({data.platformSupports?.length ?? 0})
+                        Support TAP9JA Contributions ({filteredSupports.length})
                       </h2>
                       <p className="text-xs text-slate-500">
                         100% of Support TAP9JA ❤️ contributions go directly to Admin earnings.
                       </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="relative w-full sm:w-64">
+                        <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={supportsSearch}
+                          onChange={(e) => {
+                            setSupportsSearch(e.target.value);
+                            setSupportsLimit(25);
+                          }}
+                          placeholder="Search supporter, @user, ref..."
+                          className="w-full h-10 pl-10 pr-4 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadAdminCsv('supports')}
+                        disabled={exportingType === 'supports' || (data.platformSupports?.length ?? 0) === 0}
+                        className="h-10 px-4 rounded-2xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Download className="h-4 w-4" />
+                        {exportingType === 'supports' ? 'Exporting...' : 'Export CSV'}
+                      </button>
                     </div>
                   </div>
                   <div className="overflow-x-auto">
@@ -645,14 +908,16 @@ export default function AdminPage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {!data.platformSupports || data.platformSupports.length === 0 ? (
+                        {filteredSupports.length === 0 ? (
                           <tr>
                             <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
-                              No TAP9JA support contributions recorded yet.
+                              {supportsSearch.trim()
+                                ? 'No support contributions match your search.'
+                                : 'No TAP9JA support contributions recorded yet.'}
                             </td>
                           </tr>
                         ) : (
-                          data.platformSupports.map((sup) => (
+                          filteredSupports.slice(0, supportsLimit).map((sup) => (
                             <tr key={sup.id} className="hover:bg-slate-50/70">
                               <td className="px-5 py-3 font-medium text-slate-900">{sup.supporter_name}</td>
                               <td className="px-5 py-3 font-mono-nums text-xs text-slate-600">
@@ -683,6 +948,20 @@ export default function AdminPage() {
                       </tbody>
                     </table>
                   </div>
+                  {filteredSupports.length > supportsLimit && (
+                    <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                      <span>
+                        Showing {Math.min(supportsLimit, filteredSupports.length)} of {filteredSupports.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSupportsLimit((prev) => prev + 25)}
+                        className="h-9 px-4 rounded-xl border border-slate-200 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Show more
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -693,15 +972,29 @@ export default function AdminPage() {
                 <div className="p-5 border-b border-slate-200 space-y-3.5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <h2 className="text-base font-display font-bold">All Creators ({filteredUsers.length})</h2>
-                    <div className="relative w-full sm:w-72">
-                      <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        value={userSearch}
-                        onChange={(e) => setUserSearch(e.target.value)}
-                        placeholder="Search username or email..."
-                        className="w-full h-10 pl-10 pr-4 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                      />
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="relative w-full sm:w-72">
+                        <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={userSearch}
+                          onChange={(e) => {
+                            setUserSearch(e.target.value);
+                            setUsersLimit(25);
+                          }}
+                          placeholder="Search username or email..."
+                          className="w-full h-10 pl-10 pr-4 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadAdminCsv('users')}
+                        disabled={exportingType === 'users' || data.users.length === 0}
+                        className="h-10 px-4 rounded-2xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Download className="h-4 w-4" />
+                        {exportingType === 'users' ? 'Exporting...' : 'Export CSV'}
+                      </button>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -718,7 +1011,10 @@ export default function AdminPage() {
                       <button
                         key={pill.id}
                         type="button"
-                        onClick={() => setUserFilter(pill.id)}
+                        onClick={() => {
+                          setUserFilter(pill.id);
+                          setUsersLimit(25);
+                        }}
                         className={`h-8 px-3 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
                           userFilter === pill.id
                             ? pill.id === 'flagged'
@@ -757,7 +1053,7 @@ export default function AdminPage() {
                           </td>
                         </tr>
                       ) : (
-                        filteredUsers.map((u) => {
+                        filteredUsers.slice(0, usersLimit).map((u) => {
                           const acctStatus = u.account_status || 'normal';
                           const verified = u.email_verified !== false;
                           const score = Number(u.abuse_score ?? 0);
@@ -818,6 +1114,14 @@ export default function AdminPage() {
                               <td className="px-5 py-3 text-right space-x-1.5 whitespace-nowrap">
                                 <button
                                   type="button"
+                                  onClick={() => setDetailsUserId(u.id)}
+                                  className="h-8 px-2.5 rounded-xl bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Eye className="h-3.5 w-3.5" />
+                                  Details
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => setInspectUserId(u.id)}
                                   className={`h-8 px-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
                                     acctStatus !== 'normal' || !verified
@@ -856,6 +1160,20 @@ export default function AdminPage() {
                     </tbody>
                   </table>
                 </div>
+                {filteredUsers.length > usersLimit && (
+                  <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                    <span>
+                      Showing {Math.min(usersLimit, filteredUsers.length)} of {filteredUsers.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setUsersLimit((prev) => prev + 25)}
+                      className="h-9 px-4 rounded-xl border border-slate-200 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Show more
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -924,14 +1242,38 @@ export default function AdminPage() {
 
                 {/* Recent Product Sales (Masked Buyer Email & NO external product links) */}
                 <div className="rounded-3xl bg-white border border-slate-200 overflow-hidden">
-                  <div className="p-5 border-b border-slate-200 flex items-center justify-between">
+                  <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h2 className="text-base font-display font-bold text-slate-950">
-                        Recent Product Sales ({data.recentProductSales?.length ?? 0})
+                        Recent Product Sales ({filteredSales.length})
                       </h2>
                       <p className="text-xs text-slate-500">
                         Buyer emails are privacy-masked and product delivery links are never shown in Admin.
                       </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="relative w-full sm:w-64">
+                        <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={salesSearch}
+                          onChange={(e) => {
+                            setSalesSearch(e.target.value);
+                            setSalesLimit(25);
+                          }}
+                          placeholder="Search product, @seller, ref..."
+                          className="w-full h-10 pl-10 pr-4 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadAdminCsv('sales')}
+                        disabled={exportingType === 'sales' || (data.recentProductSales?.length ?? 0) === 0}
+                        className="h-10 px-4 rounded-2xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Download className="h-4 w-4" />
+                        {exportingType === 'sales' ? 'Exporting...' : 'Export CSV'}
+                      </button>
                     </div>
                   </div>
                   <div className="overflow-x-auto">
@@ -949,14 +1291,16 @@ export default function AdminPage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {!data.recentProductSales || data.recentProductSales.length === 0 ? (
+                        {filteredSales.length === 0 ? (
                           <tr>
                             <td colSpan={8} className="px-5 py-8 text-center text-slate-500">
-                              No digital product sales recorded yet.
+                              {salesSearch.trim()
+                                ? 'No product sales match your search.'
+                                : 'No digital product sales recorded yet.'}
                             </td>
                           </tr>
                         ) : (
-                          data.recentProductSales.map((sale) => (
+                          filteredSales.slice(0, salesLimit).map((sale) => (
                             <tr key={sale.id} className="hover:bg-slate-50/70">
                               <td className="px-5 py-3">
                                 <p className="font-semibold text-slate-900">{sale.product_title}</p>
@@ -989,6 +1333,20 @@ export default function AdminPage() {
                       </tbody>
                     </table>
                   </div>
+                  {filteredSales.length > salesLimit && (
+                    <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                      <span>
+                        Showing {Math.min(salesLimit, filteredSales.length)} of {filteredSales.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSalesLimit((prev) => prev + 25)}
+                        className="h-9 px-4 rounded-xl border border-slate-200 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Show more
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -1000,23 +1358,41 @@ export default function AdminPage() {
                   <input
                     type="text"
                     value={tipSearch}
-                    onChange={(e) => setTipSearch(e.target.value)}
+                    onChange={(e) => {
+                      setTipSearch(e.target.value);
+                      setTipsLimit(25);
+                    }}
                     placeholder="Filter from_name or to_username..."
                     className="h-10 px-4 rounded-2xl border border-slate-200 text-sm flex-1 min-w-[200px]"
                   />
                   <input
                     type="date"
                     value={tipDateFilter}
-                    onChange={(e) => setTipDateFilter(e.target.value)}
+                    onChange={(e) => {
+                      setTipDateFilter(e.target.value);
+                      setTipsLimit(25);
+                    }}
                     className="h-10 px-3.5 rounded-2xl border border-slate-200 text-sm"
                   />
                   <input
                     type="number"
                     value={tipMinNgn}
-                    onChange={(e) => setTipMinNgn(e.target.value)}
+                    onChange={(e) => {
+                      setTipMinNgn(e.target.value);
+                      setTipsLimit(25);
+                    }}
                     placeholder="Min ₦"
                     className="h-10 w-28 px-3.5 rounded-2xl border border-slate-200 text-sm font-mono-nums"
                   />
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadAdminCsv('tips')}
+                    disabled={exportingType === 'tips' || data.tips.length === 0}
+                    className="h-10 px-4 rounded-2xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 disabled:opacity-45 cursor-pointer"
+                  >
+                    <Download className="h-4 w-4" />
+                    {exportingType === 'tips' ? 'Exporting...' : 'Export CSV'}
+                  </button>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
@@ -1039,7 +1415,7 @@ export default function AdminPage() {
                           </td>
                         </tr>
                       ) : (
-                        filteredTips.map((t) => (
+                        filteredTips.slice(0, tipsLimit).map((t) => (
                           <tr key={t.id} className="hover:bg-slate-50/70">
                             <td className="px-5 py-3 font-medium">{t.from_name}</td>
                             <td className="px-5 py-3 font-semibold text-emerald-700">@{t.to_username}</td>
@@ -1060,6 +1436,20 @@ export default function AdminPage() {
                     </tbody>
                   </table>
                 </div>
+                {filteredTips.length > tipsLimit && (
+                  <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                    <span>
+                      Showing {Math.min(tipsLimit, filteredTips.length)} of {filteredTips.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setTipsLimit((prev) => prev + 25)}
+                      className="h-9 px-4 rounded-xl border border-slate-200 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Show more
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1259,10 +1649,34 @@ export default function AdminPage() {
             {/* TAB E: PRO PAYMENTS */}
             {tab === 'pro' && (
               <div className="rounded-3xl bg-white border border-slate-200 overflow-hidden">
-                <div className="p-5 border-b border-slate-200">
+                <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <h2 className="text-base font-display font-bold">
-                    Pro Subscription Payments ({data.proPayments.length})
+                    Pro Subscription Payments ({filteredProPayments.length})
                   </h2>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="relative w-full sm:w-64">
+                      <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={proSearch}
+                        onChange={(e) => {
+                          setProSearch(e.target.value);
+                          setProLimit(25);
+                        }}
+                        placeholder="Search @username or reference..."
+                        className="w-full h-10 pl-10 pr-4 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadAdminCsv('pro')}
+                      disabled={exportingType === 'pro' || data.proPayments.length === 0}
+                      className="h-10 px-4 rounded-2xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 disabled:opacity-45 cursor-pointer"
+                    >
+                      <Download className="h-4 w-4" />
+                      {exportingType === 'pro' ? 'Exporting...' : 'Export CSV'}
+                    </button>
+                  </div>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
@@ -1276,14 +1690,16 @@ export default function AdminPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {data.proPayments.length === 0 ? (
+                      {filteredProPayments.length === 0 ? (
                         <tr>
                           <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
-                            No Pro subscription payments recorded yet.
+                            {proSearch.trim()
+                              ? 'No Pro payments match your search.'
+                              : 'No Pro subscription payments recorded yet.'}
                           </td>
                         </tr>
                       ) : (
-                        data.proPayments.map((p) => (
+                        filteredProPayments.slice(0, proLimit).map((p) => (
                           <tr key={p.id} className="hover:bg-slate-50/70">
                             <td className="px-5 py-3 font-semibold text-purple-700">@{p.username}</td>
                             <td className="px-5 py-3 text-right font-mono-nums font-semibold">
@@ -1302,6 +1718,20 @@ export default function AdminPage() {
                     </tbody>
                   </table>
                 </div>
+                {filteredProPayments.length > proLimit && (
+                  <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                    <span>
+                      Showing {Math.min(proLimit, filteredProPayments.length)} of {filteredProPayments.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setProLimit((prev) => prev + 25)}
+                      className="h-9 px-4 rounded-xl border border-slate-200 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Show more
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1378,12 +1808,28 @@ export default function AdminPage() {
               />
             )}
 
-            {/* TAB H: SYSTEM HEALTH & ERROR TRACKING */}
-            {tab === 'health' && (
-              <AdminHealthErrorsPanel
-                onOpenCountChange={setOpenErrorsCount}
+            {/* TAB H: SUPPORT & REPORTS INBOX */}
+            {tab === 'support' && (
+              <AdminSupportTicketsPanel
+                onOpenCountChange={setOpenTicketsCount}
                 onMessage={setMessage}
               />
+            )}
+
+            {/* TAB I: SITE SETTINGS */}
+            {tab === 'settings' && (
+              <AdminSiteSettingsPanel onMessage={setMessage} />
+            )}
+
+            {/* TAB J: SYSTEM HEALTH, ERROR TRACKING & AUDIT LOG */}
+            {tab === 'health' && (
+              <div className="space-y-6">
+                <AdminHealthErrorsPanel
+                  onOpenCountChange={setOpenErrorsCount}
+                  onMessage={setMessage}
+                />
+                <AdminAuditLogPanel onMessage={setMessage} />
+              </div>
             )}
           </>
         ) : (
@@ -1424,6 +1870,16 @@ export default function AdminPage() {
         onClose={() => setInspectUserId(null)}
         onUpdated={() => loadOverview({ silent: true })}
         onMessage={setMessage}
+      />
+
+      <AdminUserDetailsDrawer
+        userId={detailsUserId}
+        onClose={() => setDetailsUserId(null)}
+        onUpdated={() => loadOverview({ silent: true })}
+        onMessage={setMessage}
+        onInspectAbuse={(uid) => {
+          setInspectUserId(uid);
+        }}
       />
     </div>
   );

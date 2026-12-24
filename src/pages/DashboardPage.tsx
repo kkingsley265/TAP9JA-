@@ -2,17 +2,20 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Bell,
   Check,
   Copy,
   Crown,
   ExternalLink,
   GripVertical,
   HeartHandshake,
+  KeyRound,
   Link2,
   Loader2,
   Lock,
   LogOut,
   MailCheck,
+  Megaphone,
   Pencil,
   PlayCircle,
   Plus,
@@ -23,6 +26,7 @@ import {
   Trash2,
   UserCog,
   Wallet,
+  X,
   Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
@@ -31,6 +35,7 @@ import { ClicksBarChart, ViewsLineChart } from '../components/AnalyticsCharts';
 import { Avatar } from '../components/Avatar';
 import { BrandMark } from '../components/BrandMark';
 import { FreePlanAdModal } from '../components/FreePlanAdModal';
+import { PasswordInput } from '../components/PasswordInput';
 import { PlatformBadgeIcon, VerifiedBlueTick } from '../components/PlatformIcon';
 import { QrModal } from '../components/QrModal';
 import {
@@ -40,9 +45,12 @@ import {
   setUserToken,
   type CreatorLink,
   type CreatorProduct,
+  type NotificationItem,
   type PlanNotice,
   type ProductSaleRecord,
+  type ProPaymentHistoryItem,
   type PublicConfig,
+  type SiteAnnouncement,
   type UserProfile,
 } from '../lib/api';
 import { usePageResumeRefresh } from '../lib/usePageResumeRefresh';
@@ -149,14 +157,42 @@ export default function DashboardPage() {
   const [pBankCode, setPBankCode] = useState('');
   const [pAccountNumber, setPAccountNumber] = useState('');
   const [pAccountName, setPAccountName] = useState('');
+  const [pTipsEnabled, setPTipsEnabled] = useState(true);
+  const [pMinTipNgn, setPMinTipNgn] = useState('100');
   const [savingProfile, setSavingProfile] = useState(false);
 
-  // Analytics & Earnings state
+  // Analytics, Earnings & Pro History state
   const [analytics, setAnalytics] = useState<AnalyticsPayload | null>(null);
   const [tipsData, setTipsData] = useState<TipsPayload | null>(null);
+  const [proHistory, setProHistory] = useState<ProPaymentHistoryItem[]>([]);
+  const [loadingProHistory, setLoadingProHistory] = useState(false);
   const [earningsFilter, setEarningsFilter] = useState<'all' | 'tips' | 'store'>('all');
   const [requestingPayout, setRequestingPayout] = useState(false);
   const [upgradingPro, setUpgradingPro] = useState(false);
+
+  // Notifications & Broadcast Announcement state
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [markingRead, setMarkingRead] = useState(false);
+  const [announcement, setAnnouncement] = useState<SiteAnnouncement | null>(null);
+  const [dismissedAnnKey, setDismissedAnnKey] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('tap9ja_dismissed_ann') || '';
+    } catch {
+      return '';
+    }
+  });
+
+  // Account Security state (Change Password + Delete Own Account)
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
 
   // Free Plan Dashboard Ad state (never runs for active Pro users)
   const [adConfig, setAdConfig] = useState<{ adsEnabled: boolean; adCode: string } | null>(null);
@@ -183,6 +219,8 @@ export default function DashboardPage() {
     bank_code: string;
     account_number: string;
     account_name: string;
+    tips_enabled: boolean;
+    min_tip_ngn: string;
   } | null>(null);
 
   const profileFormValuesRef = useRef({
@@ -196,6 +234,8 @@ export default function DashboardPage() {
     bank_code: '',
     account_number: '',
     account_name: '',
+    tips_enabled: true,
+    min_tip_ngn: '100',
   });
   profileFormValuesRef.current = {
     name: pName,
@@ -208,6 +248,8 @@ export default function DashboardPage() {
     bank_code: pBankCode,
     account_number: pAccountNumber,
     account_name: pAccountName,
+    tips_enabled: pTipsEnabled,
+    min_tip_ngn: pMinTipNgn,
   };
 
   const syncFormFromUser = (u: UserProfile) => {
@@ -222,6 +264,8 @@ export default function DashboardPage() {
       bank_code: u.bank_code || '',
       account_number: u.account_number || '',
       account_name: u.account_name || '',
+      tips_enabled: u.tips_enabled !== false,
+      min_tip_ngn: String(Math.max(100, Number(u.min_tip_ngn ?? 100))),
     };
     lastSyncedProfileRef.current = nextSnapshot;
     setPName(nextSnapshot.name);
@@ -234,6 +278,8 @@ export default function DashboardPage() {
     setPBankCode(nextSnapshot.bank_code);
     setPAccountNumber(nextSnapshot.account_number);
     setPAccountName(nextSnapshot.account_name);
+    setPTipsEnabled(nextSnapshot.tips_enabled);
+    setPMinTipNgn(nextSnapshot.min_tip_ngn);
   };
 
   const isProfileFormDirty = () => {
@@ -250,7 +296,9 @@ export default function DashboardPage() {
       current.theme !== baseline.theme ||
       current.bank_code !== baseline.bank_code ||
       current.account_number !== baseline.account_number ||
-      current.account_name !== baseline.account_name
+      current.account_name !== baseline.account_name ||
+      current.tips_enabled !== baseline.tips_enabled ||
+      current.min_tip_ngn !== baseline.min_tip_ngn
     );
   };
 
@@ -261,15 +309,24 @@ export default function DashboardPage() {
       return;
     }
     try {
-      const [meRes, cfgRes] = await Promise.all([
+      const [meRes, cfgRes, notifRes, annRes] = await Promise.all([
         apiFetch<{ user: UserProfile; links: CreatorLink[]; planNotice?: PlanNotice }>('/api/me'),
         apiFetch<PublicConfig>('/api/config', { authMode: 'none' }),
+        apiFetch<{ notifications: NotificationItem[]; unreadCount: number }>('/api/notifications').catch(() => null),
+        apiFetch<SiteAnnouncement>('/api/announcement', { authMode: 'none' }).catch(() => null),
       ]);
       setLoadError('');
       setUser(meRes.user);
       setLinks(meRes.links);
       setPlanNotice(meRes.planNotice || null);
       setConfig(cfgRes);
+      if (notifRes) {
+        setNotifications(notifRes.notifications || []);
+        setUnreadCount(Number(notifRes.unreadCount ?? 0));
+      }
+      if (annRes) {
+        setAnnouncement(annRes);
+      }
       if (!silent || !isProfileFormDirty()) {
         syncFormFromUser(meRes.user);
       }
@@ -317,6 +374,12 @@ export default function DashboardPage() {
         .catch(() => {});
     } else if (activeTab === 'store') {
       loadProducts();
+    } else if (activeTab === 'pro') {
+      setLoadingProHistory(true);
+      apiFetch<{ payments: ProPaymentHistoryItem[] }>('/api/pro/history')
+        .then((res) => setProHistory(res.payments || []))
+        .catch(() => {})
+        .finally(() => setLoadingProHistory(false));
     }
   }, [activeTab, user, loadProducts]);
 
@@ -333,6 +396,10 @@ export default function DashboardPage() {
         .catch(() => {});
     } else if (activeTab === 'store') {
       await loadProducts({ silent: true });
+    } else if (activeTab === 'pro') {
+      apiFetch<{ payments: ProPaymentHistoryItem[] }>('/api/pro/history')
+        .then((res) => setProHistory(res.payments || []))
+        .catch(() => {});
     }
   }, [activeTab, loadAccount, loadProducts]);
 
@@ -584,15 +651,91 @@ export default function DashboardPage() {
           bank_code: pBankCode,
           account_number: pAccountNumber,
           account_name: pAccountName,
+          tips_enabled: pTipsEnabled,
+          min_tip_ngn: Math.max(100, Math.round(Number(pMinTipNgn) || 100)),
         }),
       });
       setUser(res.user);
       syncFormFromUser(res.user);
-      showToast('success', 'Profile & bank details saved.');
+      showToast('success', 'Profile, Tip Jar & bank details saved.');
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Failed to save profile.');
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  const handleMarkNotificationsRead = async () => {
+    if (unreadCount === 0) return;
+    setMarkingRead(true);
+    try {
+      await apiFetch('/api/notifications/mark-read', { method: 'POST', body: JSON.stringify({}) });
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+      setUnreadCount(0);
+    } catch {
+      showToast('error', 'Could not mark notifications as read.');
+    } finally {
+      setMarkingRead(false);
+    }
+  };
+
+  const handleDismissAnnouncement = () => {
+    if (!announcement) return;
+    const key = `${announcement.updatedAt || ''}:${announcement.message}`;
+    setDismissedAnnKey(key);
+    try {
+      window.localStorage.setItem('tap9ja_dismissed_ann', key);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (newPassword.length < 8) {
+      showToast('error', 'New password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showToast('error', 'New passwords do not match.');
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; message?: string }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword, newPassword, confirmPassword }),
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      showToast('success', res.message || 'Password updated successfully.');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Failed to update password.');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
+  const handleDeleteOwnAccount = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!deletePassword) {
+      setDeleteError('Please enter your current password to confirm.');
+      return;
+    }
+    setDeletingAccount(true);
+    setDeleteError('');
+    try {
+      await apiFetch('/api/account', {
+        method: 'DELETE',
+        body: JSON.stringify({ password: deletePassword }),
+      });
+      setUserToken(null);
+      navigate('/', { replace: true });
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Could not delete account.');
+    } finally {
+      setDeletingAccount(false);
     }
   };
 
@@ -771,6 +914,25 @@ export default function DashboardPage() {
     }
   };
 
+  const handleMoveProduct = async (index: number, delta: number) => {
+    const target = index + delta;
+    if (target < 0 || target >= products.length) return;
+    const copy = [...products];
+    const [moved] = copy.splice(index, 1);
+    copy.splice(target, 0, moved);
+    setProducts(copy);
+    try {
+      const res = await apiFetch<{ products: CreatorProduct[] }>('/api/products/reorder', {
+        method: 'PUT',
+        body: JSON.stringify({ orderedIds: copy.map((p) => p.id) }),
+      });
+      if (res.products) setProducts(res.products);
+    } catch {
+      showToast('error', 'Failed to save product order.');
+      loadProducts({ silent: true });
+    }
+  };
+
   const startEditProduct = (prod: CreatorProduct) => {
     setEditingProductId(prod.id);
     setProdTitle(prod.title);
@@ -937,6 +1099,19 @@ export default function DashboardPage() {
             <LogOut className="h-4 w-4" />
             Log out
           </button>
+          <div className="pt-1 flex items-center justify-center gap-2 text-[11px] font-medium text-slate-400">
+            <Link to="/contact" className="hover:text-slate-700 transition-colors">
+              Contact
+            </Link>
+            <span aria-hidden="true">·</span>
+            <Link to="/terms" className="hover:text-slate-700 transition-colors">
+              Terms
+            </Link>
+            <span aria-hidden="true">·</span>
+            <Link to="/privacy" className="hover:text-slate-700 transition-colors">
+              Privacy
+            </Link>
+          </div>
         </div>
       </aside>
 
@@ -955,6 +1130,78 @@ export default function DashboardPage() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((prev) => !prev)}
+                className="relative h-10 w-10 rounded-2xl border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center text-slate-700 cursor-pointer"
+                aria-label="Notifications"
+              >
+                <Bell className="h-4 w-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                )}
+              </button>
+              {notifOpen && (
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-3xl bg-white border border-slate-200 shadow-2xl z-50 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-display font-bold text-slate-950">Notifications</span>
+                      {unreadCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                          {unreadCount} new
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {unreadCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleMarkNotificationsRead}
+                          disabled={markingRead}
+                          className="text-[11px] font-semibold text-emerald-700 hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {markingRead ? 'Saving...' : 'Mark all read'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setNotifOpen(false)}
+                        className="h-7 w-7 rounded-lg hover:bg-slate-100 flex items-center justify-center text-slate-500 cursor-pointer"
+                        aria-label="Close notifications"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                    {notifications.length === 0 ? (
+                      <div className="px-4 py-8 text-center text-xs text-slate-500">
+                        No notifications yet. Tips, store sales, payouts, and Pro updates will show up here.
+                      </div>
+                    ) : (
+                      notifications.map((n) => (
+                        <div
+                          key={n.id}
+                          className={`px-4 py-3 text-left ${n.is_read ? 'bg-white' : 'bg-emerald-50/50'}`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-xs font-bold text-slate-900">{n.title}</p>
+                            {!n.is_read && <span className="h-2 w-2 rounded-full bg-emerald-600 shrink-0 mt-1" />}
+                          </div>
+                          {n.message && <p className="text-xs text-slate-600 mt-0.5 leading-snug">{n.message}</p>}
+                          <p className="text-[10px] font-mono-nums text-slate-400 mt-1">
+                            {new Date(n.created_at).toLocaleString('en-NG')}
+                          </p>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={handleCopyProfile}
@@ -1029,6 +1276,34 @@ export default function DashboardPage() {
 
         {/* Active Tab Viewport */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-5xl w-full mx-auto space-y-6">
+          {/* Admin Broadcast Announcement Banner */}
+          {announcement?.enabled &&
+            announcement.message.trim() &&
+            dismissedAnnKey !== `${announcement.updatedAt || ''}:${announcement.message}` && (
+              <div
+                className={`rounded-3xl border px-4 py-3.5 flex items-start justify-between gap-3 ${
+                  announcement.tone === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : announcement.tone === 'warning'
+                      ? 'bg-amber-50 border-amber-300 text-amber-950'
+                      : 'bg-sky-50 border-sky-200 text-sky-950'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Megaphone className="h-4 w-4 shrink-0 mt-0.5" />
+                  <p className="text-xs sm:text-sm font-medium leading-snug">{announcement.message}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDismissAnnouncement}
+                  className="h-7 w-7 rounded-lg hover:bg-black/5 flex items-center justify-center shrink-0 cursor-pointer"
+                  aria-label="Dismiss announcement"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+
           {/* Pro Expired Notice Banner */}
           {showProExpiredBanner && planNotice && (
             <div className="rounded-3xl bg-gradient-to-r from-amber-500/15 via-purple-600/10 to-emerald-500/15 border border-amber-400/50 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1632,7 +1907,25 @@ export default function DashboardPage() {
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                        <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                          <button
+                            type="button"
+                            onClick={() => handleMoveProduct(idx, -1)}
+                            disabled={idx === 0}
+                            className="h-9 w-9 rounded-xl hover:bg-slate-100 flex items-center justify-center text-slate-500 disabled:opacity-30 cursor-pointer"
+                            aria-label="Move product up"
+                          >
+                            <ArrowUp className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveProduct(idx, 1)}
+                            disabled={idx === products.length - 1}
+                            className="h-9 w-9 rounded-xl hover:bg-slate-100 flex items-center justify-center text-slate-500 disabled:opacity-30 cursor-pointer"
+                            aria-label="Move product down"
+                          >
+                            <ArrowDown className="h-4 w-4" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleToggleProduct(prod)}
@@ -1676,6 +1969,7 @@ export default function DashboardPage() {
 
           {/* TAB 2: EDIT PROFILE */}
           {activeTab === 'profile' && (
+            <>
             <form onSubmit={handleSaveProfile} className="space-y-6">
               <div>
                 <h1 className="text-2xl font-display font-bold text-slate-950">Edit Profile & Theme</h1>
@@ -1959,6 +2253,49 @@ export default function DashboardPage() {
                 </div>
               </div>
 
+              {/* Tip Jar Preferences */}
+              <div className="rounded-3xl bg-white border border-slate-200 p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-display font-bold text-slate-900">Tip Jar Settings</h2>
+                    <p className="text-xs text-slate-500">
+                      Choose whether fans see the Support Me button on your bio page and set your minimum tip amount.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={pTipsEnabled}
+                    onClick={() => setPTipsEnabled((prev) => !prev)}
+                    className={`h-10 px-4 rounded-2xl text-xs font-bold transition-colors shrink-0 cursor-pointer ${
+                      pTipsEnabled
+                        ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                        : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                    }`}
+                  >
+                    {pTipsEnabled ? 'Tip Jar: ON' : 'Tip Jar: OFF'}
+                  </button>
+                </div>
+
+                <div className="max-w-xs">
+                  <label htmlFor="min-tip-ngn" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Minimum Tip Amount (₦)
+                  </label>
+                  <input
+                    id="min-tip-ngn"
+                    type="number"
+                    min={100}
+                    max={1000000}
+                    step={50}
+                    value={pMinTipNgn}
+                    onChange={(e) => setPMinTipNgn(e.target.value)}
+                    disabled={!pTipsEnabled}
+                    className="w-full h-11 px-4 rounded-2xl border border-slate-200 text-sm font-mono-nums focus:outline-none focus:ring-2 focus:ring-emerald-500/30 disabled:bg-slate-100"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">Default is ₦100. Supporters cannot tip below this amount.</p>
+                </div>
+              </div>
+
               <div className="flex justify-end">
                 <button
                   type="submit"
@@ -1970,6 +2307,97 @@ export default function DashboardPage() {
                 </button>
               </div>
             </form>
+
+            {/* Account Security (Separate form from Profile Save) */}
+            <div className="space-y-6 pt-4 border-t border-slate-200">
+              <form
+                onSubmit={handleChangePassword}
+                className="rounded-3xl bg-white border border-slate-200 p-6 space-y-4"
+              >
+                <div className="flex items-center gap-2.5">
+                  <KeyRound className="h-5 w-5 text-emerald-700" />
+                  <div>
+                    <h2 className="text-base font-display font-bold text-slate-900">Change Password</h2>
+                    <p className="text-xs text-slate-500">Verify your current password before setting a new one.</p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label htmlFor="sec-cur-pw" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Current Password
+                    </label>
+                    <PasswordInput
+                      id="sec-cur-pw"
+                      required
+                      autoComplete="current-password"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      placeholder="Current password"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="sec-new-pw" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      New Password (8+ chars)
+                    </label>
+                    <PasswordInput
+                      id="sec-new-pw"
+                      required
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="New password"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="sec-confirm-pw" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Confirm New Password
+                    </label>
+                    <PasswordInput
+                      id="sec-confirm-pw"
+                      required
+                      minLength={8}
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Repeat new password"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={changingPassword}
+                    className="h-10 px-6 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-55 cursor-pointer"
+                  >
+                    {changingPassword && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    Update Password
+                  </button>
+                </div>
+              </form>
+
+              <div className="rounded-3xl bg-red-50/70 border border-red-200 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-display font-bold text-red-900">Danger Zone — Delete My Account</h2>
+                  <p className="text-xs text-red-800 mt-0.5">
+                    Permanently deletes your TAP9JA bio page, links, products, and notifications. This cannot be undone.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeletePassword('');
+                    setDeleteError('');
+                    setDeleteModalOpen(true);
+                  }}
+                  className="h-10 px-5 rounded-2xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Delete My Account
+                </button>
+              </div>
+            </div>
+            </>
           )}
 
           {/* TAB 3: ANALYTICS */}
@@ -2324,6 +2752,56 @@ export default function DashboardPage() {
                   ))}
                 </div>
               </div>
+
+              {/* Pro Payment History Table */}
+              <div className="rounded-3xl bg-white border border-slate-200 overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200">
+                  <h2 className="text-base font-display font-bold text-slate-900">
+                    Pro Payment History ({proHistory.length})
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Your past TAP9JA Pro subscription payments and expiry dates.
+                  </p>
+                </div>
+                {loadingProHistory ? (
+                  <div className="p-8 flex justify-center">
+                    <Loader2 className="h-5 w-5 animate-spin text-emerald-600" />
+                  </div>
+                ) : proHistory.length === 0 ? (
+                  <p className="p-6 text-sm text-slate-500">No Pro subscription payments recorded yet.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="bg-slate-50 text-xs text-slate-500">
+                        <tr>
+                          <th className="px-6 py-3 font-semibold">Amount</th>
+                          <th className="px-6 py-3 font-semibold">Paystack Reference</th>
+                          <th className="px-6 py-3 font-semibold text-right">Paid Date</th>
+                          <th className="px-6 py-3 font-semibold text-right">Expires At</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {proHistory.map((p) => (
+                          <tr key={p.id} className="hover:bg-slate-50/70">
+                            <td className="px-6 py-3 font-mono-nums font-bold text-purple-700">
+                              {formatNairaFromKobo(p.amount_kobo)}
+                            </td>
+                            <td className="px-6 py-3 font-mono-nums text-xs text-slate-600">
+                              {p.paystack_reference}
+                            </td>
+                            <td className="px-6 py-3 text-right font-mono-nums text-xs text-slate-500">
+                              {new Date(p.created_at).toLocaleDateString('en-NG')}
+                            </td>
+                            <td className="px-6 py-3 text-right font-mono-nums text-xs text-slate-800">
+                              {new Date(p.expires_at).toLocaleDateString('en-NG')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </main>
@@ -2348,6 +2826,76 @@ export default function DashboardPage() {
             setActiveTab('pro');
           }}
         />
+      )}
+
+      {deleteModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-account-title"
+        >
+          <form
+            onSubmit={handleDeleteOwnAccount}
+            className="w-full max-w-md rounded-3xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="delete-account-title" className="text-lg font-display font-bold text-red-900">
+                  Delete Your Account?
+                </h2>
+                <p className="text-xs text-slate-600 mt-1">
+                  Enter your current password to permanently delete <strong>@{user.username}</strong>, all your links,
+                  products, and notifications. Payment records are kept for accounting.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteModalOpen(false)}
+                className="h-8 w-8 rounded-xl hover:bg-slate-100 flex items-center justify-center text-slate-500 cursor-pointer"
+                aria-label="Close delete account dialog"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div>
+              <label htmlFor="delete-acct-pw" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Current Password
+              </label>
+              <PasswordInput
+                id="delete-acct-pw"
+                required
+                autoComplete="current-password"
+                value={deletePassword}
+                onChange={(e) => setDeletePassword(e.target.value)}
+                placeholder="Confirm your password"
+              />
+            </div>
+            {deleteError && (
+              <div className="rounded-2xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700">
+                {deleteError}
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeleteModalOpen(false)}
+                disabled={deletingAccount}
+                className="h-10 px-4 rounded-2xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={deletingAccount || !deletePassword}
+                className="h-10 px-5 rounded-2xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-2 disabled:opacity-55 cursor-pointer"
+              >
+                {deletingAccount && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Permanently Delete
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

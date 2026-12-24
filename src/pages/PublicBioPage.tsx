@@ -390,6 +390,8 @@ export default function PublicBioPage() {
   const ytEmbed = parseYouTubeEmbed(profile.youtube_url);
   const spotifyEmbed = parseSpotifyEmbed(profile.spotify_url);
   const whatsappClean = (profile.whatsapp_number || '').replace(/[^0-9]/g, '');
+  const tipsEnabled = profile.tips_enabled !== false;
+  const minTipNgn = Math.max(100, Number(profile.min_tip_ngn ?? 100));
 
   return (
     <div className={`min-h-screen ${theme.pageBg} py-8 px-4 flex flex-col items-center transition-colors`}>
@@ -455,16 +457,18 @@ export default function PublicBioPage() {
           </div>
 
           {/* Top Support Me Button (Below profile header, before music embeds & links — Free & Pro) */}
-          <div className="mt-5">
-            <button
-              type="button"
-              onClick={() => setTipOpen(true)}
-              className={`w-full h-12 px-5 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all ${theme.ctaBg}`}
-            >
-              <HeartHandshake className="h-4 w-4" />
-              <span>Support Me</span>
-            </button>
-          </div>
+          {tipsEnabled && (
+            <div className="mt-5">
+              <button
+                type="button"
+                onClick={() => setTipOpen(true)}
+                className={`w-full h-12 px-5 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all ${theme.ctaBg}`}
+              >
+                <HeartHandshake className="h-4 w-4" />
+                <span>Support Me</span>
+              </button>
+            </div>
+          )}
 
           {/* Music Embeds (YouTube / Spotify) */}
           {(ytEmbed || spotifyEmbed) && (
@@ -637,27 +641,31 @@ export default function PublicBioPage() {
           )}
 
           {/* Tip Jar Section + Optional WhatsApp Quick Chat (Placed Below Links / Shop) */}
-          <div className="mt-7 pt-6 border-t border-current/10 flex flex-col sm:flex-row gap-2.5">
-            <button
-              type="button"
-              onClick={() => setTipOpen(true)}
-              className={`flex-1 h-12 px-5 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all ${theme.ctaBg}`}
-            >
-              <HeartHandshake className="h-4 w-4" />
-              <span>Support Me</span>
-            </button>
-            {whatsappClean && (
-              <a
-                href={`https://wa.me/${whatsappClean}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={`h-12 px-4 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors ${theme.linkBg}`}
-              >
-                <MessageCircle className="h-4 w-4 text-emerald-500" />
-                <span>WhatsApp</span>
-              </a>
-            )}
-          </div>
+          {(tipsEnabled || whatsappClean) && (
+            <div className="mt-7 pt-6 border-t border-current/10 flex flex-col sm:flex-row gap-2.5">
+              {tipsEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setTipOpen(true)}
+                  className={`flex-1 h-12 px-5 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all ${theme.ctaBg}`}
+                >
+                  <HeartHandshake className="h-4 w-4" />
+                  <span>Support Me</span>
+                </button>
+              )}
+              {whatsappClean && (
+                <a
+                  href={`https://wa.me/${whatsappClean}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`${tipsEnabled ? '' : 'flex-1'} h-12 px-4 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors ${theme.linkBg}`}
+                >
+                  <MessageCircle className="h-4 w-4 text-emerald-500" />
+                  <span>WhatsApp</span>
+                </a>
+              )}
+            </div>
+          )}
         </div>
       </main>
 
@@ -691,6 +699,14 @@ export default function PublicBioPage() {
               Support TAP9JA ❤️
             </button>
           </div>
+          <div className="mt-2.5">
+            <Link
+              to={`/contact?report=${encodeURIComponent(profile.username)}`}
+              className="text-[11px] font-medium text-slate-950/55 hover:text-slate-950 transition-colors"
+            >
+              Report
+            </Link>
+          </div>
         </footer>
       ) : (
         <footer className="mt-7 pb-5 text-center w-full max-w-[480px] mx-auto">
@@ -700,6 +716,14 @@ export default function PublicBioPage() {
           >
             Create your own free link ✨
           </Link>
+          <div className="mt-3">
+            <Link
+              to={`/contact?report=${encodeURIComponent(profile.username)}`}
+              className={`text-[11px] font-medium opacity-60 hover:opacity-100 transition-opacity ${theme.textMuted}`}
+            >
+              Report
+            </Link>
+          </div>
         </footer>
       )}
 
@@ -709,12 +733,15 @@ export default function PublicBioPage() {
         username={profile.username}
         displayName={profile.name}
       />
-      <TipModal
-        open={tipOpen}
-        onClose={() => setTipOpen(false)}
-        username={profile.username}
-        creatorName={profile.name}
-      />
+      {tipsEnabled && (
+        <TipModal
+          open={tipOpen}
+          onClose={() => setTipOpen(false)}
+          username={profile.username}
+          creatorName={profile.name}
+          minTipNgn={minTipNgn}
+        />
+      )}
       {showWatermark && (
         <SupportTap9jaModal
           open={supportTap9jaOpen}
